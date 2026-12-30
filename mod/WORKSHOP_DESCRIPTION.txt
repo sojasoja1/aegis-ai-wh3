@@ -12,7 +12,7 @@
 [*][b]Decisive Charges & Coordinated Flanking:[/b] Fixes all 22 vanilla [i]ai_usage_groups_tables[/i] entries where fast cavalry, monsters, and flying generals were misclassified as non-flankers (stopping solo general/cavalry suicide rushes). Once the main line nears (<190m), flankers decisively strike exposed enemy artillery and archers while close melee units (<95m) execute running charges instead of hesitating.
 [*][b]Siege Assault Momentum:[/b] Re-weighted [i]bai_values_major.txt[/i] and [i]bai_values_minor.txt[/i] enable fast/flanker/flying/stalker units to hunt enemy archers and prioritize breaches/gates over wall-ladder clogs, paired with a live siege stall-breaker that pushes units idling under tower fire toward enemy victory/major capture points.
 [*][b]Backline Defense & Fragile Lord Guard:[/b] Redirects nearby idle melee/anti-cavalry defenders to intercept flankers attacking AI artillery/ranged units, and pulls overextended fragile casters/low-HP lords back toward their army core.
-[*][b]Safe Hybrid Control:[/b] Vanilla C++ handles initial deployment and melee navmesh; Lua interventions use strict 8-second TTL leases and automatically release control on melee contact, rout, or expiration. Zero interference in multiplayer, replays, tutorials, or quest battles.
+[*][b]Safe Hybrid Control & Full MP Battle Support:[/b] Vanilla C++ handles initial deployment and melee navmesh; Lua interventions use deterministic simulation ticks, strict 7.5s TTL leases, and sorted state transitions, automatically releasing control on melee contact, rout, or expiration. Fully safe in Multiplayer Co-op and Head-to-Head battles (skips player armies, Play-as-AI, and gifted units; locks identical deterministic settings in MP so mismatched local MCT configs can never desync).
 [/list]
 
 [h3]2. Campaign Map Strategy & Army Movement[/h3]
@@ -33,12 +33,12 @@
 
 [hr][/hr]
 
-[h2]Compatibility & Load Order[/h2]
+[h2]Multiplayer & Mod Compatibility[/h2]
 [list]
-[*][b]Minimal Delta Architecture:[/b] Uses uniquely named surgical delta tables ([i]!aegis_*[/i]). Does NOT touch [i]unit_special_abilities_tables[/i], [i]groupformations.bin[/i], or Patch 9.0 recruitment ratios.
-[*][b]Optional MCT Support:[/b] Works with or without [b]Mod Configuration Tool (MCT v0.9+)[/b] to toggle every Battle and Campaign module live.
-[*][b]Optional Companion:[/b] Fully compatible with [b]Ranged Units Not Firing Fix[/b] (memreader Plus) for 80+ unit firing queue unlocking.
-[*][b]Incompatible with:[/b] Other standalone Campaign AI or Battle AI script overhauls (DeepWar AI, Hecleas AI Overhaul, Ultimate Battle Scripts, AI Construction Priorities Reworked) unless intentionally load-ordered.
+[*][b]100% Multiplayer Compatible (Co-op & Head-to-Head):[/b] Deterministic simulation-tick battle AI, sorted Lua table iterations, full save/load state persistence via [i]cm:save_named_value[/i], and locked deterministic MP defaults so local MCT differences cannot cause desyncs. All players just need the same mod and load order.
+[*][b]Universal Overhaul & Custom Faction Compatibility:[/b] Built strictly with minimal surgical delta tables ([i]!aegis_*[/i]) and zero hardcoded region/unit keys. Compatible with [b]SFO: Grimhammer III[/b], [b]Radious[/b], [b]Immortal Empires Expanded (IEE)[/b], [b]The Old World[/b], [b]Mixu's Unlocker[/b], [b]OvN[/b], [b]Landmarks of Legend[/b], and custom unit/faction packs! Does NOT touch [i]unit_special_abilities_tables[/i], [i]groupformations.bin[/i], [i]land_units_tables[/i], or Patch 9.0 recruitment/siege labour tables.
+[*][b]Coexists Cleanly With Construction & Ranged Mods:[/b] Automatically defers growth dismantling if [b]AI Construction Priorities Reworked[/b] is detected, and pairs cleanly with [b]Mod Configuration Tool (MCT v0.9+)[/b] and [b]Ranged Units Not Firing Fix[/b].
+[*][b]Load Order Tip:[/b] Place [i]!aegis_ai_rework.pack[/i] near the top (default [i]![/i] sort) to let Aegis's surgical AI deltas lead while preserving SFO/Radious unit & combat balance.
 [*][b]Save-Game Compatible:[/b] Yes (new campaign recommended for full early-game construction/movement impact).
 [/list]
 

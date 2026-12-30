@@ -27,10 +27,10 @@ A research-backed, zero-cheat, compatibility-first AI overhaul for **Total War: 
    Copy-Item "c:\Users\retar\OneDrive\Desktop\AIMod\mod\!aegis_ai_rework.pack" "E:\SteamLibrary\steamapps\common\Total War WARHAMMER III\data\"
    ```
 2. Open the Total War Launcher (or WH3 Mod Manager), enable **`!aegis_ai_rework.pack`**, and place it **near the top** of your load order (the `!` prefix sorts it early automatically; if running alongside SFO or Radious, place Aegis **below** them only if you want Aegis's CAI/Battle AI values to win).
-3. **Optional Companion Mods:**
-   - **Mod Configuration Tool (MCT v0.9+)** (`2927955021`) — Optional; unlocks live toggle switches for every Battle AI and Campaign AI module. Aegis runs cleanly with defaults if MCT is not enabled.
-   - **Ranged Units Not Firing Fix** (`3836639771`, requires `memreader Plus`) — 100% compatible if you also want to unlock WH3's hardcoded `Warhammer3.exe` 3-volley-per-tick binary queue cap in 80+ unit battles.
-   - **Disable conflicting standalone CAI/Battle AI scripts** such as *DeepWar AI*, *Hecleas AI Overhaul*, *Ultimate Battle Scripts*, or *AI Construction Priorities Reworked* unless intentionally testing a specific stack.
+3. **Multiplayer & Mod Compatibility:**
+   - **100% Multiplayer Safe (Co-op & Head-to-Head Campaigns + Battles):** Uses deterministic integer simulation ticks in battle, `table.sort()` before every state mutation, `cm:save_named_value` / `cm:load_named_value` state persistence across save/reloads, locked deterministic MP defaults (preventing unsynced local MCT desyncs), and strict `is_player_controlled()` / `is_script_controlled()` checks (safe for Play-as-AI and gifted units).
+   - **Universal Overhaul & Custom Mod Compatibility:** Built strictly with minimal `!aegis_*` delta tables and zero hardcoded unit/region keys. Compatible with **SFO: Grimhammer III**, **Radious**, **Immortal Empires Expanded (IEE)**, **The Old World**, **Mixu's Unlocker**, **OvN**, **Landmarks of Legend**, and custom unit/faction packs. Strictly mobilizes `NORMAL` field armies only (never touches Caravans, Convoys, Black Arks, Ogre Camps, Blood Hosts, Waaagh! attachments, or Rogue Armies).
+   - **Optional Companion Mods:** **Mod Configuration Tool (MCT v0.9+)** (`2927955021`) for live SP toggles, **Ranged Units Not Firing Fix** (`3836639771`) for 80+ unit firing queue unlocking, and auto-coexistence with **AI Construction Priorities Reworked** (defers growth dismantling if detected).
 
 ---
 

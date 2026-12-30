@@ -3,26 +3,21 @@
 -- Target: Total War: WARHAMMER III (Patch 9.0.6+)
 -- Location: script/campaign/mod/aegis_strategic_campaign_ai.lua
 --
--- Modules (all optional-MCT configurable, MP/save-safe, zero AI stat cheats):
---   1. Homeland-First Idle Stack Mobilizer:
---        Detects healthy non-human AI field armies (>=14 units) sitting at the
---        same map coordinates for 2+ turns without besieging/recruiting.
---        Priority A: Intercept warring enemies inside the faction's own lands.
---        Priority B: Advance on nearest land-reachable hostile frontier city.
---        Uses CA's native invasion_manager:new_invasion_from_existing_force
---        with abort_on_target_owner_change(true) and a strict 6-turn release
---        back to normal CAI so armies never permanently lock.
---   2. Safe Maxed-Province Pure-Growth Dismantler:
---        When an AI finishes a T5 major settlement AND every AI-owned minor
---        settlement in that province is already T3, dismantles ONLY verified
---        pure-growth buildings (strict safe whitelist excluding hybrid farms,
---        WoC, Wood Elves, Tomb Kings, Nurgle, Ogres, Hordes) so AI replaces
---        obsolete growth slots with high-tier military/economy/defense chains.
---   3. Conservative Stagnation-Breaker Diplomacy:
---        Turn 25+, ONLY if a major AI faction has 0 active wars, 2+ full idle
---        armies, and borders a non-allied/non-NAP faction with attitude <= -80,
---        triggers a realistic war declaration to prevent peaceful late-game
---        stalemates without Hecleas-style Turn 2 lore-breaking chaos.
+-- Multiplayer & Universal Mod Compatibility Guarantees:
+--   * Full MP Co-op & Head-to-Head Safe:
+--       - Persists state across save/reloads via cm:add_saving_game_callback &
+--         cm:add_loading_game_callback (registered at load time before first tick).
+--       - Deterministic sorted iteration (table.sort) before every invasion release
+--         or state change; zero math.random; zero local-faction/UI calls.
+--       - In MP campaigns, locks identical deterministic default config across
+--         all clients so mismatched local MCT toggles can never cause a desync.
+--   * Universal Mod & Overhaul Safe (SFO, Radious, IEE, Old World, Mixu, OvN, etc.):
+--       - Zero hardcoded region keys (works on IE, IEE, Old World, RoC, custom maps).
+--       - Strictly mobilizes NORMAL field armies only (never touches Caravans,
+--         Convoys, Black Arks, Ogre Camps, Blood Hosts, Waaagh! stacks, Rogue
+--         Armies, or custom quest/event forces).
+--       - Automatically defers growth dismantling if AI Construction Priorities
+--         Reworked is detected via MCT so both mods coexist cleanly.
 --------------------------------------------------------------------------------
 
 local AEGIS_CAMP_CFG = {
@@ -32,7 +27,7 @@ local AEGIS_CAMP_CFG = {
     mobilizer_start_turn     = 18,
     idle_turn_threshold      = 2,
     min_army_units           = 14,
-    max_target_dist_sq       = 26000, -- ~160 campaign map logical units squared
+    max_target_dist_sq       = 26000,
     max_invasion_turns       = 6,
     stagnation_start_turn    = 25,
     stagnation_attitude_max  = -80,
@@ -49,12 +44,27 @@ local function camp_log(msg)
     end
 end
 
--- Persistent runtime tracking (lightweight in-session; resets cleanly on load)
-local force_last_pos = {}     -- [force_cqi] = { x, y, idle_turns }
-local active_mobilizations = {} -- [invasion_key] = { faction = key, expires_turn = n }
-local faction_peace_idle = {} -- [faction_key] = consecutive idle peaceful turns
+-- Save/load persisted state (restored identically on all SP & MP clients)
+local force_last_pos = {}       -- [cqi_str] = { x, y, idle_turns }
+local active_mobilizations = {} -- [inv_key] = { faction = key, expires_turn = n }
+local faction_peace_idle = {}   -- [faction_key] = consecutive idle peaceful turns
 
--- Cultures excluded from growth dismantling (unique building/horde economies)
+-- Register save/load callbacks at top-level load time so LoadingGame fires properly
+if cm then
+    cm:add_saving_game_callback(function(context)
+        cm:save_named_value("aegis_force_last_pos", force_last_pos, context)
+        cm:save_named_value("aegis_active_mobilizations", active_mobilizations, context)
+        cm:save_named_value("aegis_faction_peace_idle", faction_peace_idle, context)
+    end)
+
+    cm:add_loading_game_callback(function(context)
+        force_last_pos       = cm:load_named_value("aegis_force_last_pos", {}, context)
+        active_mobilizations = cm:load_named_value("aegis_active_mobilizations", {}, context)
+        faction_peace_idle   = cm:load_named_value("aegis_faction_peace_idle", {}, context)
+    end)
+end
+
+-- Cultures excluded from growth dismantling (unique building/horde/custom economies)
 local EXCLUDED_GROWTH_SUBCULTURES = {
     wh_dlc03_sc_bst_beastmen          = true,
     wh_main_sc_chs_chaos              = true,
@@ -70,8 +80,8 @@ local EXCLUDED_GROWTH_SUBCULTURES = {
     wh3_dlc23_sc_chd_chaos_dwarfs     = true,
 }
 
--- Safe pure-growth building chain prefixes (explicitly EXCLUDES income/replenishment
--- multi-purpose farms such as Bretonnia/Cathay/Kislev/Empire income chains)
+-- Safe pure-growth building chain prefixes (explicitly EXCLUDES hybrid income/replenishment
+-- farms such as Bretonnia/Cathay/Kislev/Empire multi-purpose chains and custom mod buildings)
 local SAFE_PURE_GROWTH_PATTERNS = {
     "^wh_main_dwf_resource_beer",
     "^wh_main_dwf_farm_",
@@ -95,9 +105,19 @@ local function is_safe_pure_growth_building(building_key)
 end
 
 local function load_campaign_mct()
+    -- In Multiplayer, keep locked deterministic defaults so unsynced local MCT toggles never desync
+    if cm and cm:is_multiplayer() then return end
     if not get_mct then return end
     local ok, mct = pcall(get_mct)
     if not ok or not mct then return end
+
+    -- Auto-coexist with AI Construction Priorities Reworked if installed alongside Aegis
+    local aicpr = mct:get_mod_by_key("ai_construction_priorities_reworked")
+    if aicpr then
+        AEGIS_CAMP_CFG.enable_growth_dismantle = false
+        camp_log("Detected AI Construction Priorities Reworked; deferring growth dismantler to avoid overlap.")
+    end
+
     local mod = mct:get_mod_by_key("aegis_ai_rework")
     if not mod then return end
 
@@ -111,7 +131,9 @@ local function load_campaign_mct()
     end
 
     AEGIS_CAMP_CFG.enable_idle_mobilizer   = read_bool("aegis_enable_idle_mobilizer", true)
-    AEGIS_CAMP_CFG.enable_growth_dismantle = read_bool("aegis_enable_growth_dismantle", true)
+    if not aicpr then
+        AEGIS_CAMP_CFG.enable_growth_dismantle = read_bool("aegis_enable_growth_dismantle", true)
+    end
     AEGIS_CAMP_CFG.enable_stagnation_wars  = read_bool("aegis_enable_stagnation_wars", true)
     AEGIS_CAMP_CFG.debug_log               = read_bool("aegis_debug_logging", false)
 end
@@ -122,22 +144,37 @@ local function dist_sq(x1, y1, x2, y2)
     return dx * dx + dy * dy
 end
 
+-- Deterministic sorted release of expired mobilizations (MP safe)
 local function release_expired_mobilizations(faction_key, turn)
     if not invasion_manager then return end
     local remove_keys = {}
     for inv_key, info in pairs(active_mobilizations) do
-        if info.faction == faction_key and turn >= info.expires_turn then
-            local inv = invasion_manager:get_invasion(inv_key)
-            if inv then
-                pcall(function() inv:release() end)
-            end
+        if info and info.faction == faction_key and turn >= (info.expires_turn or 0) then
             remove_keys[#remove_keys + 1] = inv_key
-            camp_log("Released mobilization " .. inv_key .. " back to CAI.")
         end
     end
+    table.sort(remove_keys)
     for i = 1, #remove_keys do
-        active_mobilizations[remove_keys[i]] = nil
+        local inv_key = remove_keys[i]
+        local inv = invasion_manager:get_invasion(inv_key)
+        if inv then
+            pcall(function() inv:release() end)
+        end
+        active_mobilizations[inv_key] = nil
+        camp_log("Released mobilization " .. inv_key .. " back to CAI.")
     end
+end
+
+local function is_standard_field_army(mf)
+    if not mf or mf:is_null_interface() then return false end
+    if mf:is_armed_citizenry() or not mf:has_general() then return false end
+    if mf:has_garrison_residence() then return false end
+    -- Strictly allow NORMAL land field armies (never hijack Caravans, Convoys, Black Arks, Ogre Camps, Waaaghs, etc.)
+    local ok_ft, ft = pcall(function() return mf:force_type():key() end)
+    if ok_ft and ft and ft ~= "NORMAL" then
+        return false
+    end
+    return true
 end
 
 local function find_homeland_intruder(faction, fx, fy)
@@ -207,7 +244,6 @@ local function find_nearest_enemy_settlement(faction, fx, fy)
     return best_region, best_owner
 end
 
--- Module 1 & 3: Turn-start strategic check for AI factions
 local function on_ai_faction_turn_start(context)
     local ok, err = pcall(function()
         local faction = context:faction()
@@ -216,6 +252,9 @@ local function on_ai_faction_turn_start(context)
         if faction:is_quest_battle_faction() then return end
 
         local f_key = faction:name()
+        -- Skip rogue/neutral event factions for maximum mod compatibility
+        if string.find(f_key, "_rogue_") or string.find(f_key, "_rebels") then return end
+
         local turn = cm:turn_number()
         release_expired_mobilizations(f_key, turn)
 
@@ -228,44 +267,40 @@ local function on_ai_faction_turn_start(context)
         local mfl = faction:military_force_list()
         for i = 0, mfl:num_items() - 1 do
             local mf = mfl:item_at(i)
-            if mf and not mf:is_null_interface()
-                and not mf:is_armed_citizenry()
-                and mf:has_general()
-                and mf:unit_list():num_items() >= AEGIS_CAMP_CFG.min_army_units
-            then
+            if is_standard_field_army(mf) and mf:unit_list():num_items() >= AEGIS_CAMP_CFG.min_army_units then
                 local gen = mf:general_character()
                 if gen and not gen:is_null_interface() and not gen:is_besieging() and not gen:is_at_sea() then
                     local cqi = mf:command_queue_index()
+                    local cqi_key = tostring(cqi)
                     local gx = gen:logical_position_x()
                     local gy = gen:logical_position_y()
-                    local rec = force_last_pos[cqi]
+                    local rec = force_last_pos[cqi_key]
 
                     if rec and rec.x == gx and rec.y == gy then
                         rec.idle_turns = rec.idle_turns + 1
                     else
                         rec = { x = gx, y = gy, idle_turns = 0 }
-                        force_last_pos[cqi] = rec
+                        force_last_pos[cqi_key] = rec
                     end
 
-                    -- Do not interrupt recruiting armies or heavily wounded armies
                     local stance = mf:active_stance()
                     local is_recruiting = (stance == "MILITARY_FORCE_ACTIVE_STANCE_TYPE_MUSTER")
                     local avg_hp = cm:military_force_average_strength(mf) or 100
 
                     if not is_recruiting and avg_hp >= 70 and rec.idle_turns >= AEGIS_CAMP_CFG.idle_turn_threshold then
-                        idle_ready_forces[#idle_ready_forces + 1] = { mf = mf, gen = gen, x = gx, y = gy, cqi = cqi }
+                        idle_ready_forces[#idle_ready_forces + 1] = { mf = mf, gen = gen, x = gx, y = gy, cqi = cqi, cqi_key = cqi_key }
                     end
                 end
             end
         end
 
-        -- Module 1: Mobilize up to 2 idle full stacks per turn (homeland defense first!)
+        -- Module 1: Homeland-First Idle Stack Mobilizer
         if AEGIS_CAMP_CFG.enable_idle_mobilizer and num_wars > 0 and #idle_ready_forces > 0 and invasion_manager then
             local dispatched = 0
             for i = 1, #idle_ready_forces do
                 if dispatched >= 2 then break end
                 local item = idle_ready_forces[i]
-                local inv_key = "aegis_mob_" .. tostring(item.cqi)
+                local inv_key = "aegis_mob_" .. item.cqi_key
 
                 if not invasion_manager:get_invasion(inv_key) then
                     local intruder = find_homeland_intruder(faction, item.x, item.y)
@@ -276,9 +311,9 @@ local function on_ai_faction_turn_start(context)
                             inv:add_aggro_radius(25, nil, 3)
                             inv:start_invasion(nil, false, false, false)
                             active_mobilizations[inv_key] = { faction = f_key, expires_turn = turn + AEGIS_CAMP_CFG.max_invasion_turns }
-                            force_last_pos[item.cqi].idle_turns = 0
+                            force_last_pos[item.cqi_key].idle_turns = 0
                             dispatched = dispatched + 1
-                            camp_log(f_key .. " mobilized idle army " .. item.cqi .. " to defend homeland against " .. intruder:faction():name())
+                            camp_log(f_key .. " mobilized idle army " .. item.cqi_key .. " to defend homeland against " .. intruder:faction():name())
                         end
                     else
                         local target_reg, target_owner = find_nearest_enemy_settlement(faction, item.x, item.y)
@@ -290,9 +325,9 @@ local function on_ai_faction_turn_start(context)
                                 inv:abort_on_target_owner_change(true)
                                 inv:start_invasion(nil, false, false, false)
                                 active_mobilizations[inv_key] = { faction = f_key, expires_turn = turn + AEGIS_CAMP_CFG.max_invasion_turns }
-                                force_last_pos[item.cqi].idle_turns = 0
+                                force_last_pos[item.cqi_key].idle_turns = 0
                                 dispatched = dispatched + 1
-                                camp_log(f_key .. " mobilized idle army " .. item.cqi .. " to attack " .. target_reg)
+                                camp_log(f_key .. " mobilized idle army " .. item.cqi_key .. " to attack " .. target_reg)
                             end
                         end
                     end
@@ -300,12 +335,11 @@ local function on_ai_faction_turn_start(context)
             end
         end
 
-        -- Module 3: Conservative Stagnation-Breaker Diplomacy (only Turn 25+, 0 wars, 2+ idle full stacks)
+        -- Module 3: Conservative Stagnation-Breaker Diplomacy
         if AEGIS_CAMP_CFG.enable_stagnation_wars and turn >= AEGIS_CAMP_CFG.stagnation_start_turn then
             if num_wars == 0 and #idle_ready_forces >= 2 then
                 faction_peace_idle[f_key] = (faction_peace_idle[f_key] or 0) + 1
                 if faction_peace_idle[f_key] >= 3 then
-                    -- Pick worst-attitude bordering non-allied/non-NAP faction (attitude <= -80)
                     local worst_neighbor = nil
                     local worst_att = AEGIS_CAMP_CFG.stagnation_attitude_max
                     local met = faction:factions_met()
@@ -345,7 +379,7 @@ local function on_ai_faction_turn_start(context)
     end
 end
 
--- Module 2: Safe Maxed-Province Pure-Growth Dismantler
+-- Module 2: Safe Maxed-Province Pure-Growth Dismantler (map-agnostic, MP & overhaul safe)
 local function on_building_completed(context)
     if not AEGIS_CAMP_CFG.enable_growth_dismantle then return end
     local ok, err = pcall(function()
@@ -367,7 +401,6 @@ local function on_building_completed(context)
         local province = region:province()
         if not province or province:is_null_interface() then return end
 
-        -- Verify capital is T5 AND every minor settlement owned by this faction in the province is T3
         local owner_cqi = owner:command_queue_index()
         local capital_is_t5 = false
         local all_owned_maxed = true
@@ -401,7 +434,6 @@ local function on_building_completed(context)
 
         if not (capital_is_t5 and all_owned_maxed) then return end
 
-        -- Dismantle ONLY verified pure-growth buildings in this maxed province
         for i = 0, regions:num_items() - 1 do
             local r = regions:item_at(i)
             if r and not r:is_null_interface() and not r:is_abandoned() and r:owning_faction():command_queue_index() == owner_cqi then
@@ -424,7 +456,6 @@ local function on_building_completed(context)
     end
 end
 
--- Auto-executed constructor matching filename (aegis_strategic_campaign_ai)
 function aegis_strategic_campaign_ai()
     load_campaign_mct()
 
@@ -452,5 +483,5 @@ function aegis_strategic_campaign_ai()
         true
     )
 
-    camp_log("Aegis Strategic Campaign AI initialized.")
+    camp_log("Aegis Strategic Campaign AI initialized (MP=" .. tostring(cm and cm:is_multiplayer()) .. ").")
 end

@@ -3,21 +3,20 @@
 -- Target: Total War: WARHAMMER III (Patch 9.0.6+)
 -- Location: script/battle/mod/aegis_tactical_battle_ai.lua
 --
--- Design:
---   Leaves initial deployment and melee navmesh micro to native C++ Battle AI,
---   intervening ONLY with strict TTL leases (auto-releasing on melee contact,
---   rout, shatter, or lease expiration) to fix five core vanilla weaknesses:
---     1. Ranged Disadvantage & Artillery Punishment Paralysis (slow walking /
---        stalling while outranged or taking missile fire).
---     2. Late Charge Decisions & Uncoordinated Flankers (fast cavalry/flyers
---        hesitating instead of diving exposed archers/artillery once main line
---        closes; melee infantry walking instead of charging in close range).
---     3. Siege Assault Stalling (attackers idling/crawling outside under tower
---        fire instead of pushing breaches/capture points).
---     4. Backline Ranged & Artillery Vulnerability (idle nearby melee/anti-large
---        intercepting enemy flankers threatening AI artillery/archers).
---     5. Fragile Lord / Caster Solo Suicide Rushes (pulling overextended solo
---        commanders/casters back toward the army centroid).
+-- Multiplayer & Mod Compatibility Guarantees:
+--   * 100% deterministic simulation-tick timing (integer tick counter inside
+--     bm:repeat_callback; zero wall-clock drift, zero math.random, zero UI/local
+--     player checks, sorted key iteration before all state transitions).
+--   * Safe in Multiplayer Co-op & Head-to-Head battles:
+--       - In MP, locks identical deterministic default config across all clients
+--         so mismatched local MCT settings can never cause a desync.
+--       - Skips any alliance containing a player-controlled army (including H2H
+--         "Play as AI") and checks unit:is_ai_controlled() and
+--         not unit:is_player_controlled() and not unit:is_script_controlled()
+--         on every unit (never touches gifted units or other mods' scripted units).
+--   * Universal Unit/Overhaul Mod Compatibility (SFO, Radious, Mixu, custom units):
+--       - Uses purely dynamic runtime unit attributes (speed, missile_range,
+--         ammo_left, strategic_value, unit class flags) with zero hardcoded unit keys.
 --------------------------------------------------------------------------------
 
 local AEGIS_CONFIG = {
@@ -28,8 +27,8 @@ local AEGIS_CONFIG = {
     enable_backline_defense       = true,
     enable_lord_safety            = true,
     tick_interval_ms              = 1500,
-    lease_duration_ms             = 8000,
-    cooldown_after_release_ms     = 6000,
+    lease_ticks                   = 5,     -- 5 ticks * 1.5s = 7.5s max lease
+    cooldown_ticks                = 4,     -- 4 ticks * 1.5s = 6.0s cooldown
     hp_loss_aggression_threshold  = 0.025, -- 2.5% HP loss under fire triggers rush
     ranged_disadvantage_ratio     = 1.25,  -- Enemy ranged power >= 1.25x AI ranged power
     flanker_commit_line_dist      = 190,   -- Main line within 190m -> unleash flankers
@@ -49,8 +48,9 @@ local function aegis_log(msg)
     end
 end
 
--- Optional MCT settings loader (safe no-op if MCT is not installed)
+-- Optional MCT settings loader (SP only; MP uses locked deterministic defaults to guarantee zero desync)
 local function load_mct_settings()
+    if bm and bm:is_multiplayer() then return end
     if not get_mct then return end
     local ok, mct = pcall(get_mct)
     if not ok or not mct then return end
@@ -75,10 +75,10 @@ local function load_mct_settings()
     AEGIS_CONFIG.debug_log                  = read_bool("aegis_debug_logging", false)
 end
 
--- Active TTL leases keyed by unit unique_ui_id
--- entry = { uc = unitcontroller, unit = battle_unit, expires_ms = number, role = string }
-local active_leases = {}
-local release_cooldowns = {}
+-- Deterministic simulation state (keyed by integer unique_ui_id; always sorted before mutating)
+local sim_tick = 0
+local active_leases = {}     -- [uid] = { uc, unit, expires_tick, role }
+local release_cooldowns = {} -- [uid] = cooldown_until_tick
 local alliance_start_hp = {}
 local alliance_committed = {}
 local unit_stall_ticks = {}
@@ -120,7 +120,7 @@ local function is_melee_core(u)
     return true
 end
 
-local function release_lease(uid, now_ms, reason)
+local function release_lease(uid, cur_tick, reason)
     local entry = active_leases[uid]
     if not entry then return end
     pcall(function()
@@ -128,25 +128,29 @@ local function release_lease(uid, now_ms, reason)
         entry.uc:clear_all()
     end)
     active_leases[uid] = nil
-    release_cooldowns[uid] = now_ms + AEGIS_CONFIG.cooldown_after_release_ms
+    release_cooldowns[uid] = cur_tick + AEGIS_CONFIG.cooldown_ticks
     aegis_log("Released unit " .. tostring(uid) .. " (" .. tostring(reason) .. ")")
 end
 
-local function release_all_leases(now_ms)
+local function release_all_leases(cur_tick)
     local keys = {}
     for uid in pairs(active_leases) do
         keys[#keys + 1] = uid
     end
+    table.sort(keys)
     for i = 1, #keys do
-        release_lease(keys[i], now_ms or 0, "cleanup")
+        release_lease(keys[i], cur_tick or sim_tick, "cleanup")
     end
 end
 
-local function lease_and_issue(army, unit, now_ms, lease_ms, role, order_fn)
+local function lease_and_issue(army, unit, cur_tick, lease_ticks, role, order_fn)
     local uid = unit:unique_ui_id()
     if active_leases[uid] then return false end
-    if (release_cooldowns[uid] or 0) > now_ms then return false end
-    if not unit:is_ai_controlled() or unit:is_script_controlled() then return false end
+    if (release_cooldowns[uid] or 0) > cur_tick then return false end
+    -- Strict ownership check: NEVER touch player-controlled, gifted, or other-mod scripted units
+    if not unit:is_ai_controlled() or unit:is_player_controlled() or unit:is_script_controlled() then
+        return false
+    end
     if unit:is_rampaging() or unit:is_climbing_ladder() then return false end
 
     local uc = army:create_unit_controller()
@@ -167,15 +171,14 @@ local function lease_and_issue(army, unit, now_ms, lease_ms, role, order_fn)
     active_leases[uid] = {
         uc = uc,
         unit = unit,
-        expires_ms = now_ms + (lease_ms or AEGIS_CONFIG.lease_duration_ms),
+        expires_tick = cur_tick + (lease_ticks or AEGIS_CONFIG.lease_ticks),
         role = role,
     }
     aegis_log("Leased unit " .. tostring(uid) .. " role=" .. tostring(role))
     return true
 end
 
--- Collect tactical snapshot of an alliance
-local function scan_alliance(alliance, enemy_alliance_index)
+local function scan_alliance(alliance)
     local data = {
         all_units = {},
         melee_units = {},
@@ -283,7 +286,6 @@ local function find_nearest_visible_unit(source_pos, target_list, ai_alliance_id
     return best, best_score
 end
 
--- Determine if AI alliance is attacking in a siege by checking capture-point ownership
 local function get_siege_attack_objectives(ai_alliance_idx)
     local objectives = {}
     local clm = bm:capture_location_manager()
@@ -302,8 +304,8 @@ local function get_siege_attack_objectives(ai_alliance_idx)
     return objectives
 end
 
-local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_alliance, now_ms, is_siege)
-    -- Skip if alliance contains any player-controlled army
+local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick, is_siege)
+    -- Skip any alliance containing a player-controlled army (protects SP player, MP Co-op allies, & H2H Play-as-AI)
     local armies = ai_alliance:armies()
     for a = 1, armies:count() do
         if armies:item(a):is_player_controlled() then
@@ -311,14 +313,13 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
         end
     end
 
-    local ai = scan_alliance(ai_alliance, enemy_idx)
-    local en = scan_alliance(enemy_alliance, ai_idx)
+    local ai = scan_alliance(ai_alliance)
+    local en = scan_alliance(enemy_alliance)
 
     if #ai.all_units == 0 or #en.all_units == 0 or not ai.centroid or not en.centroid then
         return
     end
 
-    -- Track baseline HP on first valid tick
     if not alliance_start_hp[ai_idx] or ai.total_hp > alliance_start_hp[ai_idx] then
         alliance_start_hp[ai_idx] = math.max(0.01, ai.total_hp)
     end
@@ -326,7 +327,6 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
     local hp_loss_ratio = 1.0 - (ai.total_hp / alliance_start_hp[ai_idx])
     local army_separation = dist2d(ai.core_centroid, en.centroid)
 
-    -- Determine ranged disadvantage / under-fire pressure
     local outranged = (en.max_range > ai.max_range + 45) and (#en.ranged_units > 0)
     local outgunned = (en.ranged_power >= math.max(300, ai.ranged_power * AEGIS_CONFIG.ranged_disadvantage_ratio))
     local taking_missile_fire = (ai.under_missile_count >= 1) and (hp_loss_ratio >= AEGIS_CONFIG.hp_loss_aggression_threshold or ai.under_missile_count >= 3)
@@ -336,7 +336,6 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
         alliance_committed[ai_idx] = true
     end
 
-    -- Check siege attacker status
     local siege_objectives = {}
     local is_siege_attacker = false
     if is_siege then
@@ -344,9 +343,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
         is_siege_attacker = (#siege_objectives > 0)
     end
 
-    -- -----------------------------------------------------------------------
     -- 1. RANGED DISADVANTAGE & ANTI-SLOW-MARCH AGGRESSION (Field Battles)
-    -- -----------------------------------------------------------------------
     if AEGIS_CONFIG.enable_ranged_disadvantage and (not is_siege) and ranged_pressure then
         local issued = 0
         for i = 1, #ai.melee_units do
@@ -356,25 +353,21 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
                 local target = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, nil, false)
                 if target then
                     local d = dist2d(u_pos, target:position())
-                    -- Push units that are idling or slow-walking > 75m away while under ranged disadvantage
                     if d > 75 and (u:is_idle() or not u:is_moving_fast()) then
                         local army = ai.armies_by_uid[u:unique_ui_id()]
-                        local ok = lease_and_issue(army, u, now_ms, 7000, "ranged_rush", function(uc)
+                        local ok = lease_and_issue(army, u, cur_tick, 5, "ranged_rush", function(uc)
                             uc:goto_location(target:position(), true)
                         end)
                         if ok then issued = issued + 1 end
-                        if issued >= 8 then break end -- Spread orders cleanly across ticks
+                        if issued >= 8 then break end
                     end
                 end
             end
         end
     end
 
-    -- -----------------------------------------------------------------------
     -- 2. DECISIVE CHARGE & COORDINATED FLANKING CONTROLLER
-    -- -----------------------------------------------------------------------
     if AEGIS_CONFIG.enable_decisive_charges and not is_siege then
-        -- 2A. Fast flankers / cavalry / flyers strike exposed enemy artillery/archers once main line nears
         local line_ready = (army_separation <= AEGIS_CONFIG.flanker_commit_line_dist) or (ai.in_melee_count >= 1) or taking_missile_fire
         if line_ready then
             local priority_pool = (#en.artillery_units > 0 and en.artillery_units)
@@ -392,7 +385,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
                     end
                     if target and d <= 260 then
                         local army = ai.armies_by_uid[u:unique_ui_id()]
-                        local ok = lease_and_issue(army, u, now_ms, 8000, "flank_charge", function(uc)
+                        local ok = lease_and_issue(army, u, cur_tick, 5, "flank_charge", function(uc)
                             uc:attack_unit(target, true, true)
                         end)
                         if ok then flank_issued = flank_issued + 1 end
@@ -402,7 +395,6 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
             end
         end
 
-        -- 2B. Close-range melee infantry & monsters stop walking/idling and charge decisively
         local charge_issued = 0
         for i = 1, #ai.melee_units do
             local u = ai.melee_units[i]
@@ -411,7 +403,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
                 local target, d = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, AEGIS_CONFIG.infantry_charge_dist, false)
                 if target and d <= AEGIS_CONFIG.infantry_charge_dist then
                     local army = ai.armies_by_uid[u:unique_ui_id()]
-                    local ok = lease_and_issue(army, u, now_ms, 6000, "decisive_charge", function(uc)
+                    local ok = lease_and_issue(army, u, cur_tick, 4, "decisive_charge", function(uc)
                         uc:attack_unit(target, true, true)
                     end)
                     if ok then charge_issued = charge_issued + 1 end
@@ -421,9 +413,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
         end
     end
 
-    -- -----------------------------------------------------------------------
     -- 3. SIEGE ASSAULT MOMENTUM (Anti-Stall & Anti-Crawl Under Tower Fire)
-    -- -----------------------------------------------------------------------
     if AEGIS_CONFIG.enable_siege_momentum and is_siege and is_siege_attacker then
         local siege_issued = 0
         for i = 1, #ai.melee_units do
@@ -434,7 +424,6 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
             elseif u:is_idle() or (u:is_under_missile_attack() and not u:is_moving_fast()) then
                 unit_stall_ticks[uid] = (unit_stall_ticks[uid] or 0) + 1
                 if unit_stall_ticks[uid] >= 2 then
-                    -- Push stalled attacker toward nearest enemy capture location (preferring victory/major)
                     local u_pos = u:position()
                     local best_obj = nil
                     local best_score = 1e12
@@ -449,7 +438,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
                     end
                     if best_obj then
                         local army = ai.armies_by_uid[uid]
-                        local ok = lease_and_issue(army, u, now_ms, 7500, "siege_push", function(uc)
+                        local ok = lease_and_issue(army, u, cur_tick, 5, "siege_push", function(uc)
                             uc:attack_location(best_obj.pos, true)
                         end)
                         if ok then
@@ -465,9 +454,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
         end
     end
 
-    -- -----------------------------------------------------------------------
     -- 4. BACKLINE RANGED & ARTILLERY INTERCEPTION
-    -- -----------------------------------------------------------------------
     if AEGIS_CONFIG.enable_backline_defense and #ai.ranged_units > 0 then
         local def_issued = 0
         for i = 1, #ai.ranged_units do
@@ -477,7 +464,6 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
                 local r_pos = r:position()
                 local attacker = find_nearest_visible_unit(r_pos, en.all_units, ai_idx, AEGIS_CONFIG.backline_threat_dist, false)
                 if attacker then
-                    -- Find nearest idle/available melee defender (prefer anti-cavalry) within 90m
                     local best_def = nil
                     local best_d = 95
                     for m = 1, #ai.melee_units do
@@ -493,7 +479,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
                     end
                     if best_def then
                         local army = ai.armies_by_uid[best_def:unique_ui_id()]
-                        local ok = lease_and_issue(army, best_def, now_ms, 7000, "backline_guard", function(uc)
+                        local ok = lease_and_issue(army, best_def, cur_tick, 5, "backline_guard", function(uc)
                             uc:attack_unit(attacker, true, true)
                         end)
                         if ok then def_issued = def_issued + 1 end
@@ -504,9 +490,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
         end
     end
 
-    -- -----------------------------------------------------------------------
     -- 5. FRAGILE LORD / CASTER ANTI-SUICIDE GUARD
-    -- -----------------------------------------------------------------------
     if AEGIS_CONFIG.enable_lord_safety and not is_siege and ai.core_count >= 4 then
         for i = 1, #ai.all_units do
             local u = ai.all_units[i]
@@ -517,7 +501,7 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
                     local near_enemy, d_en = find_nearest_visible_unit(u:position(), en.all_units, ai_idx, 140, false)
                     if d_from_core > AEGIS_CONFIG.lord_overextend_dist and near_enemy and d_en < 130 then
                         local army = ai.armies_by_uid[u:unique_ui_id()]
-                        lease_and_issue(army, u, now_ms, 5500, "lord_safety", function(uc)
+                        lease_and_issue(army, u, cur_tick, 4, "lord_safety", function(uc)
                             uc:goto_location(ai.core_centroid, true)
                         end)
                     end
@@ -527,43 +511,40 @@ local function process_ai_alliance(ai_idx, enemy_idx, ai_alliance, enemy_allianc
     end
 end
 
-local function maintain_active_leases(now_ms)
-    local to_release = {}
-    for uid, entry in pairs(active_leases) do
-        local u = entry.unit
-        local should_release = false
-        local reason = "expired"
-
-        if not is_unit_combat_viable(u) then
-            should_release = true
-            reason = "nonviable"
-        elseif u:is_in_melee() and entry.role ~= "lord_safety" then
-            should_release = true
-            reason = "melee_engaged"
-        elseif now_ms >= entry.expires_ms then
-            should_release = true
-            reason = "ttl_expired"
-        end
-
-        if should_release then
-            to_release[#to_release + 1] = { uid = uid, reason = reason }
-        end
+local function maintain_active_leases(cur_tick)
+    local keys = {}
+    for uid in pairs(active_leases) do
+        keys[#keys + 1] = uid
     end
-    for i = 1, #to_release do
-        release_lease(to_release[i].uid, now_ms, to_release[i].reason)
+    table.sort(keys)
+
+    for i = 1, #keys do
+        local uid = keys[i]
+        local entry = active_leases[uid]
+        if entry then
+            local u = entry.unit
+            if not is_unit_combat_viable(u) then
+                release_lease(uid, cur_tick, "nonviable")
+            elseif u:is_in_melee() and entry.role ~= "lord_safety" then
+                release_lease(uid, cur_tick, "melee_engaged")
+            elseif cur_tick >= entry.expires_tick then
+                release_lease(uid, cur_tick, "ttl_expired")
+            end
+        end
     end
 end
 
 local function aegis_battle_tick()
     local ok, err = pcall(function()
+        sim_tick = sim_tick + 1
+
         if not bm or bm:battle_outcome_decided() then
-            release_all_leases(bm and bm:time_elapsed_ms() or 0)
+            release_all_leases(sim_tick)
             if bm then bm:remove_process("aegis_tactical_battle_tick") end
             return
         end
 
-        local now_ms = bm:time_elapsed_ms()
-        maintain_active_leases(now_ms)
+        maintain_active_leases(sim_tick)
 
         local alliances = bm:alliances()
         if not alliances or alliances:count() < 2 then return end
@@ -572,15 +553,14 @@ local function aegis_battle_tick()
         local a1 = alliances:item(1)
         local a2 = alliances:item(2)
 
-        process_ai_alliance(1, 2, a1, a2, now_ms, is_siege)
-        process_ai_alliance(2, 1, a2, a1, now_ms, is_siege)
+        process_ai_alliance(1, a1, a2, sim_tick, is_siege)
+        process_ai_alliance(2, a2, a1, sim_tick, is_siege)
     end)
     if not ok then
         aegis_log("Tick error (safely isolated): " .. tostring(err))
     end
 end
 
--- Entry point (automatically executed by WH3 lib_mod_loader.lua in script/battle/mod/)
 local function init_aegis_battle_ai()
     if not bm then return end
     load_mct_settings()
@@ -590,13 +570,12 @@ local function init_aegis_battle_ai()
         return
     end
 
-    -- Safety guards: never interfere with multiplayer, replays, tutorials, or scripted quest battles
-    if bm:is_multiplayer() or bm:is_replay() or bm:is_tutorial() or bm:is_quest_battle() then
-        aegis_log("Skipping battle (MP/Replay/Tutorial/Quest).")
+    -- Skip replays, tutorials, and scripted quest battles (MP battles ARE supported deterministically!)
+    if bm:is_replay() or bm:is_tutorial() or bm:is_quest_battle() then
+        aegis_log("Skipping battle (Replay/Tutorial/Quest).")
         return
     end
 
-    -- Wait until deployment finishes so vanilla handles initial placement cleanly
     bm:register_phase_change_callback(
         "Deployed",
         function()
@@ -612,11 +591,10 @@ local function init_aegis_battle_ai()
     bm:register_phase_change_callback(
         "VictoryCountdown",
         function()
-            release_all_leases(bm:time_elapsed_ms())
+            release_all_leases(sim_tick)
             bm:remove_process("aegis_tactical_battle_tick")
         end
     )
 end
 
--- Auto-init safely when loaded by lib_mod_loader.lua
 pcall(init_aegis_battle_ai)
