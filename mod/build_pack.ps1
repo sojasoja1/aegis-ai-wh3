@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds and validates !aegis_ai_rework.pack for Total War: WARHAMMER III (Patch 9.0.6+)
     using RPFM v5.3.4's official MCP backend so every DB table uses the exact vanilla
@@ -113,7 +113,7 @@ try {
 
     Write-Host "[2/6] Building Campaign Strategy & Army Movement DB deltas..." -ForegroundColor Cyan
 
-    # 1. cai_variables_tables (14 surgical keys)
+    # 1. cai_variables_tables (15 surgical keys — incl. landmark & high-tier construction value target)
     Add-DeltaTable "cai_variables_tables" "!aegis_cai_vars" @(
         @{ match=@{ key="CAI_VARIABLE_ATTACK_ALL_ENEMY_SETTLEMENTS_IF_FACTION_HASNT_EXPANDED_FOR_ROUNDS" }; values=@{ value=3.0 } },
         @{ match=@{ key="CAI_VARIABLE_ATTACK_ALL_ENEMY_SETTLEMENTS_IF_FACTION_HASNT_EXPANDED_MAX_PRIORITY_IN_ROUNDS" }; values=@{ value=7.0 } },
@@ -126,7 +126,8 @@ try {
         @{ match=@{ key="CAI_VARIABLE_TURNS_TO_IGNORE_SETTLEMENT_AFTER_RAZING" }; values=@{ value=2.0 } },
         @{ match=@{ key="CAI_VARIABLE_TURNS_TO_IGNORE_SETTLEMENT_AFTER_SACKING" }; values=@{ value=1.0 } },
         @{ match=@{ key="CAI_VARIABLE_TURNS_TO_IGNORE_SETTLEMENT_AFTER_SACKING_CRD" }; values=@{ value=1.0 } },
-        @{ match=@{ key="CAI_VARIABLE_CNSTR_PRIORITY_OVER_COST_MODIFICATION" }; values=@{ value=0.22 } },
+        @{ match=@{ key="CAI_VARIABLE_CNSTR_PRIORITY_OVER_COST_MODIFICATION" }; values=@{ value=0.25 } },
+        @{ match=@{ key="CAI_VARIABLE_CONSTRUCTION_SYSTEM_VALUE_FOR_MONEY_CONSIDERATION_TARGET" }; values=@{ value=2600.0 } },
         @{ match=@{ key="CAI_VARIABLE_STRATEGIC_STANCE_CONTROL_WEIGHT_FOR_TASKS" }; values=@{ value=0.25 } },
         @{ match=@{ key="CAI_VARIABLE_MAX_GOAL_EVALUATIONS_PER_ROUND" }; values=@{ value=4500.0 } }
     )
@@ -273,6 +274,8 @@ try {
         @{ key="aegis_enable_siege_momentum_tooltip"; text="Pushes stalled attacking AI units toward enemy capture points instead of idling under tower fire." },
         @{ key="aegis_enable_backline_defense_text"; text="Backline Ranged & Artillery Protection" },
         @{ key="aegis_enable_backline_defense_tooltip"; text="Redirects nearby idle AI melee/anti-large defenders to intercept flankers attacking AI ranged/artillery." },
+        @{ key="aegis_enable_spellcaster_ai_text"; text="Tactical Spellcaster AI (365 Vanilla Spells)" },
+        @{ key="aegis_enable_spellcaster_ai_tooltip"; text="Aims directional Wind/Breath spells down enemy lines, drops Bombardments/Vortexes on pinned blobs without friendly fire, snipes Lords/Monsters, and heals wounded blobs." },
         @{ key="aegis_enable_lord_safety_text"; text="Fragile Lord / Caster Anti-Suicide Guard" },
         @{ key="aegis_enable_lord_safety_tooltip"; text="Pulls overextended solo AI spellcaster/low-HP lords back toward their main line." },
         @{ key="aegis_sec_campaign_title"; text="Strategic Campaign AI" },
@@ -297,6 +300,7 @@ try {
     $textFiles = @(
         @{ disk="$srcDir\battle_ai\bai_values_major.txt"; pack="battle_ai/bai_values_major.txt"; fmt="Plain" },
         @{ disk="$srcDir\battle_ai\bai_values_minor.txt"; pack="battle_ai/bai_values_minor.txt"; fmt="Plain" },
+        @{ disk="$srcDir\script\battle\mod\aegis_spell_catalog.lua"; pack="script/battle/mod/aegis_spell_catalog.lua"; fmt="Lua" },
         @{ disk="$srcDir\script\battle\mod\aegis_tactical_battle_ai.lua"; pack="script/battle/mod/aegis_tactical_battle_ai.lua"; fmt="Lua" },
         @{ disk="$srcDir\script\campaign\mod\aegis_strategic_campaign_ai.lua"; pack="script/campaign/mod/aegis_strategic_campaign_ai.lua"; fmt="Lua" },
         @{ disk="$srcDir\script\mct\settings\aegis_ai_mct.lua"; pack="script/mct/settings/aegis_ai_mct.lua"; fmt="Lua" }

@@ -3,6 +3,7 @@
 -- Executes the REAL production scripts against an emulated WH3 9.0.6 API harness.
 --------------------------------------------------------------------------------
 
+local SPELL_CATALOG   = "c:/Users/retar/OneDrive/Desktop/AIMod/mod/src/script/battle/mod/aegis_spell_catalog.lua"
 local BATTLE_SCRIPT   = "c:/Users/retar/OneDrive/Desktop/AIMod/mod/src/script/battle/mod/aegis_tactical_battle_ai.lua"
 local CAMPAIGN_SCRIPT = "c:/Users/retar/OneDrive/Desktop/AIMod/mod/src/script/campaign/mod/aegis_strategic_campaign_ai.lua"
 
@@ -72,8 +73,13 @@ local function make_unit(cfg)
         _ai = (cfg.ai ~= nil) and cfg.ai or true,
         _player = cfg.player or false,
         _scripted = cfg.scripted or false,
+        _spells = cfg.spells or {},
+        _type = cfg.unit_type or "",
+        _current_target = cfg.current_target,
     }
     function u:unique_ui_id() return self._uid end
+    function u:type() return self._type end
+    function u:current_target() return self._current_target end
     function u:position() return self._pos end
     function u:is_valid_target() return true end
     function u:is_routing() return self._routing end
@@ -113,6 +119,13 @@ local function make_unit(cfg)
     function u:is_rampaging() return false end
     function u:is_climbing_ladder() return false end
     function u:is_on_top_of_wall() return false end
+    function u:owned_non_passive_special_abilities() return self._spells end
+    function u:can_perform_special_ability(k)
+        for i = 1, #self._spells do
+            if self._spells[i] == k then return true end
+        end
+        return false
+    end
     return u
 end
 
@@ -121,12 +134,16 @@ local function setup_battle_env(opts)
     local phase_cbs = {}
     local repeat_cbs = {}
 
-    local function make_army(units, is_player)
+    local function make_army(units, is_player, wom, wom_res)
         return {
             _units = make_list(units),
             _is_player = is_player or false,
+            _wom = wom or 25,
+            _wom_res = wom_res or 50,
             is_player_controlled = function(self) return self._is_player end,
             units = function(self) return self._units end,
+            winds_of_magic_current = function(self) return self._wom end,
+            winds_of_magic_reserve = function(self) return self._wom_res end,
             create_unit_controller = function()
                 local assigned = {}
                 return {
@@ -159,13 +176,23 @@ local function setup_battle_env(opts)
                             orders[#orders + 1] = { op = "attack_loc", uid = assigned[i]._uid, x = pos:get_x(), z = pos:get_z(), fast = fast }
                         end
                     end,
+                    perform_special_ability = function(_, key, tgt)
+                        for i = 1, #assigned do
+                            orders[#orders + 1] = { op = "cast_unit", uid = assigned[i]._uid, key = key, target = tgt and tgt._uid or nil }
+                        end
+                    end,
+                    perform_special_ability_ground = function(_, key, pos, angle, width)
+                        for i = 1, #assigned do
+                            orders[#orders + 1] = { op = "cast_ground", uid = assigned[i]._uid, key = key, x = pos:get_x(), z = pos:get_z(), angle = angle, width = width }
+                        end
+                    end,
                 }
             end,
         }
     end
 
-    local a1 = { armies = function() return make_list({ make_army(opts.a1_units, opts.a1_player) }) end }
-    local a2 = { armies = function() return make_list({ make_army(opts.a2_units, opts.a2_player) }) end }
+    local a1 = { armies = function() return make_list({ make_army(opts.a1_units, opts.a1_player, opts.a1_wom, opts.a1_wom_res) }) end }
+    local a2 = { armies = function() return make_list({ make_army(opts.a2_units, opts.a2_player, opts.a2_wom, opts.a2_wom_res) }) end }
 
     local cap_locs = opts.capture_locations or {}
     local clm = make_list(cap_locs)
@@ -190,6 +217,7 @@ local function setup_battle_env(opts)
         remove_process = function(_, name) repeat_cbs[name] = nil end,
     }
 
+    assert(loadfile(SPELL_CATALOG))()
     assert(loadfile(BATTLE_SCRIPT))()
     if phase_cbs["Deployed"] then phase_cbs["Deployed"]() end
 
@@ -252,6 +280,16 @@ run_test("2. Coordinated Flanker charges enemy artillery & close melee executes 
     tick(1)
     assert_true(has_order(orders, "attack_unit", 202, { target = 101, fast = true }), "Fast flanker should charge exposed enemy artillery")
     assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = true }), "Close melee unit should charge instead of walking")
+
+    -- Also verify moving fast flanker & breakthrough melee dive weak unengaged ranged infantry over armored melee!
+    local en_spear = make_unit({ uid = 105, x = 0, z = 50, val = 500, ai = false, player = true })
+    local en_gun   = make_unit({ uid = 106, x = 10, z = 30, range = 145, ammo = 20, val = 650, ai = false, player = true })
+    local ai_wolf  = make_unit({ uid = 205, x = 80, z = 90, is_cav = true, fast_spd = 9.0, idle = false, moving_fast = true }) -- moving flanker within 135m of gunners!
+    local ai_boss  = make_unit({ uid = 206, x = 5, z = 95, is_cmd = true, idle = true }) -- melee lord 45m from spears vs 65m from exposed gunners (-55 bonus -> dives gunners!)
+    local o2, t2 = setup_battle_env({ a1_units = { en_spear, en_gun }, a1_player = true, a2_units = { ai_wolf, ai_boss }, a2_player = false })
+    t2(1)
+    assert_true(has_order(o2, "attack_unit", 205, { target = 106, fast = true }), "Moving fast flanker must snap-dive exposed weak ranged infantry")
+    assert_true(has_order(o2, "attack_unit", 206, { target = 106, fast = true }), "Breakthrough melee lord must prioritize weak unengaged ranged infantry")
 end)
 
 run_test("3. Siege Assault Momentum pushes stalled attackers toward enemy victory point", function()
@@ -349,8 +387,8 @@ run_test("11. Zero-Disruption Ranged Focus-Fire ignores actively firing artiller
     local en_inf  = make_unit({ uid = 102, x = 15, z = 105, men = 90, init_men = 90, val = 800, ai = false, player = true })
     local en_cav  = make_unit({ uid = 103, x = 60, z = 150, men = 45, init_men = 45, is_cav = true, val = 850, ai = false, player = true })
 
-    local ai_arty_active  = make_unit({ uid = 200, x = -20, z = 350, range = 440, ammo = 25, is_arty = true, idle = true })
-    local ai_arty_stalled = make_unit({ uid = 201, x = 0, z = 350, range = 440, ammo = 25, is_arty = true, idle = true })
+    local ai_arty_active  = make_unit({ uid = 200, x = -20, z = 350, range = 440, ammo = 25, is_arty = true, unit_type = "wh_main_emp_art_helstorm_rocket_battery", idle = true })
+    local ai_arty_stalled = make_unit({ uid = 201, x = 0, z = 350, range = 440, ammo = 25, is_arty = true, unit_type = "wh_main_emp_art_helstorm_rocket_battery", idle = true })
     local ai_gun          = make_unit({ uid = 202, x = 55, z = 255, range = 145, ammo = 20, idle = true })
     local ai_outr         = make_unit({ uid = 203, x = 90, z = 255, range = 130, ammo = 20, is_cav = true, fast_spd = 8.4, idle = true })
 
@@ -386,6 +424,81 @@ run_test("12. Role-Aware Melee Targeting (Anti-Large -> Cav, Monsters -> Dense I
     assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = true }), "Anti-large infantry should prioritize charging cavalry")
     assert_true(has_order(orders, "attack_unit", 202, { target = 101, fast = true }), "Large monster should prioritize dense multi-model infantry block")
     assert_true(not has_order(orders, "attack_unit", 203), "Fragile hero wizard must NEVER be ordered to melee-charge")
+end)
+
+run_test("13. Tactical Spellcaster AI sweeps directional Wind spell down enemy line & aborts on friendly fire", function()
+    local en_1 = make_unit({ uid = 101, x = 0,  z = 100, men = 90, init_men = 90, ai = false, player = true })
+    local en_2 = make_unit({ uid = 102, x = 30, z = 100, men = 90, init_men = 90, ai = false, player = true })
+    local wiz  = make_unit({ uid = 201, x = 15, z = 180, men = 1, init_men = 1, can_magic = true, spells = { "wh_main_spell_fire_the_burning_head", "mod_custom_unknown_spell" } })
+
+    local orders, tick = setup_battle_env({ a1_units = { en_1, en_2 }, a1_player = true, a2_units = { wiz }, a2_player = false, a2_wom = 20 })
+    tick(1)
+    local found_wind = false
+    for i = 1, #orders do
+        local o = orders[i]
+        if o.op == "cast_ground" and o.uid == 201 and o.key == "wh_main_spell_fire_the_burning_head" then
+            assert_true(math.abs(math.abs(o.angle) - 90) < 10, "Wind spell must aim lengthwise (~90 deg) down enemy line, got " .. tostring(o.angle))
+            found_wind = true
+        end
+    end
+    assert_true(found_wind, "Fire wizard should cast directional Burning Head down enemy line")
+
+    -- Now put a friendly unit right inside the blast corridor -> MUST NOT cast!
+    local ally_blocker = make_unit({ uid = 202, x = 15, z = 100, men = 90, init_men = 90, moving_fast = true })
+    local orders2, tick2 = setup_battle_env({ a1_units = { en_1, en_2 }, a1_player = true, a2_units = { wiz, ally_blocker }, a2_player = false, a2_wom = 20 })
+    tick2(1)
+    assert_true(not has_order(orders2, "cast_ground", 201), "Wind spell MUST abort when friendly infantry is inside blast corridor")
+end)
+
+run_test("14. Spellcaster AI drops Comet on pinned blob, snipes Lords with Spirit Leech, and heals wounded allies", function()
+    -- A. Comet of Casandora targets pinned 2-unit blob over solo skirmisher
+    local en_solo = make_unit({ uid = 101, x = -90, z = 100, men = 20, init_men = 20, moving_fast = true, ai = false, player = true })
+    local en_b1   = make_unit({ uid = 102, x = 20,  z = 100, men = 90, init_men = 90, in_melee = true, ai = false, player = true })
+    local en_b2   = make_unit({ uid = 103, x = 35,  z = 105, men = 90, init_men = 90, in_melee = true, ai = false, player = true })
+    local wiz_h   = make_unit({ uid = 201, x = 20,  z = 240, men = 1, init_men = 1, can_magic = true, spells = { "wh_main_spell_heavens_comet_of_casandora" } })
+    local o1, t1 = setup_battle_env({ a1_units = { en_solo, en_b1, en_b2 }, a1_player = true, a2_units = { wiz_h }, a2_player = false, a2_wom = 20 })
+    t1(1)
+    assert_true(has_order(o1, "cast_ground", 201, { key = "wh_main_spell_heavens_comet_of_casandora", x = 20, z = 100 }), "Comet must target pinned dense blob")
+
+    -- B. Spirit Leech (100m base range) snipes Enemy Lord at 80m instead of 100-man chaff
+    local en_lord  = make_unit({ uid = 111, x = 0,  z = 100, men = 1, init_men = 1, is_cmd = true, val = 1600, hp = 0.9, ai = false, player = true })
+    local en_chaff = make_unit({ uid = 112, x = 10, z = 120, men = 100, init_men = 100, val = 300, ai = false, player = true })
+    local wiz_d    = make_unit({ uid = 211, x = 0,  z = 180, men = 1, init_men = 1, can_magic = true, spells = { "wh_main_spell_death_spirit_leech" } })
+    local o2, t2 = setup_battle_env({ a1_units = { en_lord, en_chaff }, a1_player = true, a2_units = { wiz_d }, a2_player = false, a2_wom = 15 })
+    t2(1)
+    assert_true(has_order(o2, "cast_unit", 211, { key = "wh_main_spell_death_spirit_leech", target = 111 }), "Spirit Leech must snipe single-entity Lord, not chaff")
+
+    -- C. Earth Blood heals wounded ally
+    local ally_hurt = make_unit({ uid = 222, x = 0, z = 200, hp = 0.45, val = 1100, moving_fast = true })
+    local wiz_l     = make_unit({ uid = 221, x = 0, z = 240, men = 1, init_men = 1, can_magic = true, spells = { "wh_dlc05_spell_life_earth_blood" } })
+    local o3, t3 = setup_battle_env({ a1_units = { en_chaff }, a1_player = true, a2_units = { wiz_l, ally_hurt }, a2_player = false, a2_wom = 15 })
+    t3(1)
+    assert_true(has_order(o3, "cast_ground", 221, { key = "wh_dlc05_spell_life_earth_blood" }) or has_order(o3, "cast_unit", 221, { key = "wh_dlc05_spell_life_earth_blood", target = 222 }), "Earth Blood must heal wounded ally")
+end)
+
+run_test("15. 3-Tier Artillery Profiles: Helstorms->Infantry, Cannons->Giants, Hellcannons->Multi-Purpose Elite/Monster", function()
+    local en_giant = make_unit({ uid = 101, x = 0,  z = 100, men = 1,   init_men = 1,   val = 1500, ai = false, player = true })
+    local en_orcs  = make_unit({ uid = 102, x = 20, z = 105, men = 100, init_men = 100, val = 850,  ai = false, player = true })
+    local en_gob   = make_unit({ uid = 103, x = -10,z = 105, men = 120, init_men = 120, val = 300,  ai = false, player = true })
+
+    -- 1. Helstorm (scatter_anti_infantry) aiming at lone Giant -> MUST redirect onto 100-man Orcs!
+    local ai_hel   = make_unit({ uid = 201, x = 0,  z = 350, range = 480, ammo = 24, is_arty = true, unit_type = "wh_main_emp_art_helstorm_rocket_battery", idle = false, current_target = en_giant })
+    -- 2. Great Cannon (precision_anti_large) aiming at cheap Goblin chaff -> MUST redirect onto Giant!
+    local ai_can   = make_unit({ uid = 202, x = 20, z = 350, range = 450, ammo = 24, is_arty = true, unit_type = "wh_main_emp_art_great_cannon", idle = false, current_target = en_gob })
+    -- 3. Hellcannon (multi_purpose_ap) aiming at high-value Giant -> MUST NOT be interrupted (effective vs monsters!)
+    local ai_hell1 = make_unit({ uid = 203, x = -20,z = 350, range = 450, ammo = 24, is_arty = true, unit_type = "wh_main_chs_art_hellcannon", idle = false, current_target = en_giant })
+    -- 4. Hellcannon (multi_purpose_ap) wasting ammo on cheap Goblin chaff -> MUST redirect onto high-value Giant/Elite!
+    local ai_hell2 = make_unit({ uid = 204, x = 40, z = 350, range = 450, ammo = 24, is_arty = true, unit_type = "wh_main_chs_art_hellcannon", idle = false, current_target = en_gob })
+
+    local orders, tick = setup_battle_env({
+        a1_units = { en_giant, en_orcs, en_gob }, a1_player = true,
+        a2_units = { ai_hel, ai_can, ai_hell1, ai_hell2 }, a2_player = false,
+    })
+    tick(1)
+    assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = false }), "Helstorm must redirect off lone Giant onto dense infantry")
+    assert_true(has_order(orders, "attack_unit", 202, { target = 101, fast = false }), "Great Cannon must redirect off cheap chaff onto Giant")
+    assert_true(not has_order(orders, "attack_unit", 203), "Hellcannon already firing at high-value Giant must NOT be interrupted")
+    assert_true(has_order(orders, "attack_unit", 204, { target = 101, fast = false }) or has_order(orders, "attack_unit", 204, { target = 102, fast = false }), "Hellcannon wasting ammo on cheap chaff must switch to high-value target")
 end)
 
 -- ============================================================================
@@ -601,11 +714,11 @@ run_test("8. Safe Growth Dismantler fires ONLY at T5 capital + T3 minors & prese
     env.fire("BuildingCompleted", ctx)
     assert_true(#env.dismantled_buildings == 0, "Must not dismantle growth while a minor settlement is still T2")
 
-    -- Upgrade minor to T3 -> MUST dismantle pure wh2_main_hef_growth_* ONLY, NOT wh_main_brt_farm_3!
-    local r_min_t3 = make_region(false, 3, { "wh2_main_hef_growth_2" }, owner_hef, prov)
+    -- Upgrade minor to T3 -> MUST dismantle pure wh2_main_hef_growth_* ONLY, NOT wh_main_brt_farm_3 or modded landmarks!
+    local r_min_t3 = make_region(false, 3, { "wh2_main_hef_growth_2", "wh2_main_hef_growth_landmark_special_3" }, owner_hef, prov)
     prov.regions = function() return make_zero_list({ r_cap, r_min_t3 }) end
     env.fire("BuildingCompleted", ctx)
-    assert_true(#env.dismantled_buildings == 2, "Should dismantle exactly the 2 pure-growth buildings and preserve hybrid farm")
+    assert_true(#env.dismantled_buildings == 2, "Should dismantle exactly the 2 pure-growth buildings and preserve hybrid farm & modded landmark")
     assert_true(env.dismantled_buildings[1] == "wh2_main_hef_growth_3" and env.dismantled_buildings[2] == "wh2_main_hef_growth_2", "Wrong building dismantled")
 end)
 

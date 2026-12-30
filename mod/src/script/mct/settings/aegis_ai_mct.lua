@@ -32,6 +32,7 @@ add_toggle("aegis_enable_ranged_disadvantage", "aegis_sec_battle", true)
 add_toggle("aegis_enable_decisive_charges", "aegis_sec_battle", true)
 add_toggle("aegis_enable_siege_momentum", "aegis_sec_battle", true)
 add_toggle("aegis_enable_backline_defense", "aegis_sec_battle", true)
+add_toggle("aegis_enable_spellcaster_ai", "aegis_sec_battle", true)
 add_toggle("aegis_enable_lord_safety", "aegis_sec_battle", true)
 
 -- Section 2: Campaign AI

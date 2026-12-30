@@ -96,6 +96,14 @@ local SAFE_PURE_GROWTH_PATTERNS = {
 
 local function is_safe_pure_growth_building(building_key)
     if not building_key then return false end
+    -- Explicit Landmark / Unique Building Protection (vanilla & modded landmarks never touched!)
+    local lower = string.lower(building_key)
+    if string.find(lower, "special", 1, true)
+        or string.find(lower, "landmark", 1, true)
+        or string.find(lower, "unique", 1, true)
+    then
+        return false
+    end
     for i = 1, #SAFE_PURE_GROWTH_PATTERNS do
         if string.find(building_key, SAFE_PURE_GROWTH_PATTERNS[i]) then
             return true

@@ -36,10 +36,12 @@ local AEGIS_CONFIG = {
     enable_siege_momentum         = true,
     enable_backline_defense       = true,
     enable_ranged_focus_fire      = true,
+    enable_spellcaster_ai         = true,
     enable_lord_safety            = true,
     tick_interval_ms              = 1500,
     lease_ticks                   = 5,     -- 5 ticks * 1.5s = 7.5s max lease
     cooldown_ticks                = 4,     -- 4 ticks * 1.5s = 6.0s cooldown
+    caster_cast_cooldown_ticks    = 5,     -- 5 ticks * 1.5s = 7.5s between scripted casts per caster
     hp_loss_aggression_threshold  = 0.025, -- 2.5% HP loss under fire triggers rush
     ranged_disadvantage_ratio     = 1.25,  -- Enemy ranged power >= 1.25x AI ranged power
     flanker_commit_line_dist      = 210,   -- Main line within 210m -> unleash flankers
@@ -51,6 +53,7 @@ local AEGIS_CONFIG = {
     backline_cav_response_dist    = 175,   -- Friendly cavalry responds up to 175m to save backline
     backline_inf_response_dist    = 100,   -- Friendly infantry responds up to 100m to save backline
     ranged_stall_ticks_required   = 4,     -- Require 4 idle ticks (6s) w/ zero shots before nudging ranged
+    arty_retarget_cooldown_ticks  = 6,     -- 6 ticks * 1.5s = 9s between artillery target corrections (preserves reloads)
     lord_overextend_dist          = 120,   -- Pull back solo fragile lord >120m ahead of army
     debug_log                     = false,
 }
@@ -88,6 +91,7 @@ local function load_mct_settings()
     AEGIS_CONFIG.enable_decisive_charges    = read_bool("aegis_enable_decisive_charges", true)
     AEGIS_CONFIG.enable_siege_momentum      = read_bool("aegis_enable_siege_momentum", true)
     AEGIS_CONFIG.enable_backline_defense    = read_bool("aegis_enable_backline_defense", true)
+    AEGIS_CONFIG.enable_spellcaster_ai      = read_bool("aegis_enable_spellcaster_ai", true)
     AEGIS_CONFIG.enable_lord_safety         = read_bool("aegis_enable_lord_safety", true)
     AEGIS_CONFIG.debug_log                  = read_bool("aegis_debug_logging", false)
 end
@@ -101,6 +105,8 @@ local alliance_committed = {}
 local unit_stall_ticks = {}
 local unit_ranged_stall = {}
 local unit_last_ammo = {}
+local arty_retarget_cooldown = {}
+local caster_cast_cooldown = {}
 
 local function dist2d(pos_a, pos_b)
     local dx = pos_a:get_x() - pos_b:get_x()
@@ -125,6 +131,61 @@ end
 
 local function is_artillery_unit(u)
     return u:is_artillery() or u:is_fixed_artillery() or u:is_unlimbered_artillery() or u:is_limbered_artillery()
+end
+
+-- Classifies artillery into 3 distinct tactical profiles across vanilla AND modded units:
+--   1. "precision_anti_large"  (Cannons, Bolt Throwers, Luminarks, Warp Lightning, Little Grom)
+--   2. "scatter_anti_infantry" (Helstorms, Mortars, Catapults, Rockets, Trebuchets, Flame/Magma Cannons)
+--   3. "multi_purpose_ap"      (Hellcannons, Doom Divers, Organ Guns, Helblasters, Dreadquakes, Caskets, Cygors, & unknown modded artillery)
+local function get_artillery_profile(u)
+    local utype = (u.type and string.lower(tostring(u:type() or ""))) or ""
+    -- 1. Multi-purpose / guided / high-AP volley artillery (effective vs BOTH elite infantry AND single-entity monsters!)
+    if string.find(utype, "hellcannon", 1, true)
+        or string.find(utype, "doom_diver", 1, true)
+        or string.find(utype, "organ_gun", 1, true)
+        or string.find(utype, "helblaster", 1, true)
+        or string.find(utype, "dreadquake", 1, true)
+        or string.find(utype, "casket", 1, true)
+        or string.find(utype, "cygor", 1, true)
+        or string.find(utype, "queen_bess", 1, true)
+        or string.find(utype, "steam_tank", 1, true)
+    then
+        return "multi_purpose_ap"
+    end
+    -- 2. Precision direct-fire / anti-large / counter-battery pieces
+    if string.find(utype, "great_cannon", 1, true)
+        or string.find(utype, "warp_lightning", 1, true)
+        or string.find(utype, "carronade", 1, true)
+        or string.find(utype, "bolt_thrower", 1, true)
+        or string.find(utype, "luminark", 1, true)
+        or string.find(utype, "little_grom", 1, true)
+        or string.find(utype, "grand_cannon", 1, true)
+        or string.find(utype, "ironblaster", 1, true)
+        or string.find(utype, "skullcannon", 1, true)
+        or string.find(utype, "bone_giant", 1, true)
+        or (string.find(utype, "cannon", 1, true)
+            and not string.find(utype, "flame_cannon", 1, true)
+            and not string.find(utype, "magma_cannon", 1, true))
+    then
+        return "precision_anti_large"
+    end
+    -- 3. Area-splash / scatter / anti-infantry pieces (poor single-entity accuracy; devastating vs dense infantry)
+    if string.find(utype, "helstorm", 1, true)
+        or string.find(utype, "rocket", 1, true)
+        or string.find(utype, "mortar", 1, true)
+        or string.find(utype, "catapult", 1, true)
+        or string.find(utype, "lobber", 1, true)
+        or string.find(utype, "trebuchet", 1, true)
+        or string.find(utype, "grudge_thrower", 1, true)
+        or string.find(utype, "plagueclaw", 1, true)
+        or string.find(utype, "flame_cannon", 1, true)
+        or string.find(utype, "magma_cannon", 1, true)
+        or string.find(utype, "deathshrieker", 1, true)
+    then
+        return "scatter_anti_infantry"
+    end
+    -- Safe default for unknown/modded artillery: multi-purpose (never blindly blocks valid elite targets!)
+    return "multi_purpose_ap"
 end
 
 local function is_fast_flanker(u)
@@ -321,17 +382,39 @@ local function find_best_target(source_pos, target_list, ai_alliance_idx, max_di
                 if opts.prefer_artillery and is_artillery_unit(t) then
                     score = score - 50
                 end
+                if opts.prefer_soft_ranged and (not t:is_in_melee()) then
+                    if is_artillery_unit(t) then
+                        score = score - 70
+                    elseif is_ranged_unit(t) and not is_fast_flanker(t) then
+                        score = score - 55 -- High priority: exposed weak backline archers/gunners!
+                    end
+                end
                 if opts.prefer_large and is_large_unit(t) then
                     score = score - 40
+                end
+                if opts.prefer_single_or_monster then
+                    local init_m = (t.initial_number_of_men and t:initial_number_of_men()) or t:number_of_men_alive() or 60
+                    local sv = t:strategic_value() or 400
+                    if is_artillery_unit(t) then
+                        score = score - 95 -- Prime counter-battery target for Cannons!
+                    elseif init_m <= 16 and (is_large_unit(t) or t:is_commanding_unit() or sv >= 900) then
+                        score = score - 85 -- High-priority Giant / Monster / Steam Tank / Lord!
+                    elseif is_large_unit(t) then
+                        score = score - 50 -- Heavy cavalry / monstrous infantry
+                    elseif (t:number_of_men_alive() or 1) >= 70 and sv < 550 then
+                        score = score + 65 -- Don't waste cannonballs on cheap Goblin/Skavenslave chaff
+                    end
                 end
                 if opts.prefer_multi_model then
                     local men = t:number_of_men_alive() or 1
                     if men >= 55 and not is_fast_flanker(t) then
-                        score = score - 55 -- Dense infantry block: prime artillery & monster target
+                        score = score - 70 -- Dense infantry block: prime Helstorm/Mortar/monster target
+                    elseif men >= 40 and not is_fast_flanker(t) then
+                        score = score - 40
                     elseif men >= 35 then
                         score = score - 15
-                    elseif men <= 3 then
-                        score = score + 75 -- Avoid wasting artillery volleys on lone heroes
+                    elseif men <= 4 then
+                        score = score + 140 -- Strictly avoid wasting Helstorm/Mortar rockets on single entities!
                     end
                 end
                 if opts.prefer_high_value then
@@ -494,22 +577,82 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             return unit_ranged_stall[uid] >= AEGIS_CONFIG.ranged_stall_ticks_required
         end
 
-        -- 2A. Truly stalled Artillery -> shoot dense multi-model infantry well inside range (<=85% max range)
+        -- 2A. 3-Tier Role-Aware Artillery Target Selection (Zero Reload-Disruption!)
+        --     * scatter_anti_infantry (Helstorms, Mortars, Catapults): Redirects off lone single entities (<=4 men)
+        --       onto dense multi-model infantry (>=40 men).
+        --     * precision_anti_large (Great Cannons, Bolt Throwers, Warp Lightning): Redirects off cheap chaff
+        --       onto high-value monsters/Lords, large units, & counter-battery artillery.
+        --     * multi_purpose_ap (Hellcannons, Doom Divers, Organ Guns, Helblasters, unknown modded arty):
+        --       Effective against BOTH elite infantry AND single-entity monsters! Never interrupts valid elite/monster
+        --       targets; only redirects if wasting ammo on cheap low-value chaff (sv < 450) when elites (>=750) exist.
         for i = 1, #ai.artillery_units do
             local art = ai.artillery_units[i]
-            if is_ranged_unit(art) and is_truly_stalled_ranged(art) then
-                local rng = (art:missile_range() or 300) * 0.85
-                local target = find_best_target(art:position(), en.all_units, ai_idx, rng, {
-                    require_unengaged = true,
-                    prefer_multi_model = true,
-                    prefer_high_value = true,
-                })
-                if target then
-                    local army = ai.armies_by_uid[art:unique_ui_id()]
-                    if lease_and_issue(army, art, cur_tick, 3, "arty_focus", function(uc)
-                        uc:attack_unit(target, true, false)
-                    end) then
-                        unit_ranged_stall[art:unique_ui_id()] = 0
+            if is_ranged_unit(art) and not art:is_in_melee() and not active_leases[art:unique_ui_id()] then
+                local auid = art:unique_ui_id()
+                local profile = get_artillery_profile(art)
+                local stalled = is_truly_stalled_ranged(art)
+                local bad_target = false
+
+                -- Check current_target() for obvious role mismatches (respecting 9s cooldown so reloads aren't interrupted)
+                if (not stalled) and (arty_retarget_cooldown[auid] or 0) <= cur_tick and art.current_target then
+                    local ok_ct, ct = pcall(function() return art:current_target() end)
+                    if ok_ct and ct and is_unit_combat_viable(ct) then
+                        local ct_men = ct:number_of_men_alive() or 1
+                        local ct_sv  = ct:strategic_value() or 400
+                        if profile == "scatter_anti_infantry" and ct_men <= 4 then
+                            bad_target = true -- Helstorm/Mortar wasting rockets on a lone Giant/Lord/Hero!
+                        elseif profile == "precision_anti_large" and ct_men >= 70 and ct_sv < 550 and not is_large_unit(ct) then
+                            bad_target = true -- Cannon wasting shots on cheap Goblin/Skavenslave chaff!
+                        elseif profile == "multi_purpose_ap" and ct_sv < 450 and not is_artillery_unit(ct) then
+                            bad_target = true -- Hellcannon/Organ Gun/Doom Diver wasting AP shots on cheap chaff!
+                        end
+                    end
+                end
+
+                if stalled or bad_target then
+                    local rng = (art:missile_range() or 300) * 0.88
+                    local target = nil
+                    if profile == "precision_anti_large" then
+                        target = find_best_target(art:position(), en.all_units, ai_idx, rng, {
+                            require_unengaged = true,
+                            prefer_single_or_monster = true,
+                            prefer_high_value = true,
+                        })
+                        if bad_target and target then
+                            local tm = (target.initial_number_of_men and target:initial_number_of_men()) or target:number_of_men_alive() or 60
+                            if not (is_artillery_unit(target) or is_large_unit(target) or tm <= 16) then
+                                target = nil
+                            end
+                        end
+                    elseif profile == "scatter_anti_infantry" then
+                        target = find_best_target(art:position(), en.all_units, ai_idx, rng, {
+                            require_unengaged = true,
+                            prefer_multi_model = true,
+                            prefer_high_value = true,
+                        })
+                        if bad_target and target and (target:number_of_men_alive() or 1) < 40 then
+                            target = nil
+                        end
+                    else
+                        -- multi_purpose_ap: shoots highest-value unengaged elites, monsters, OR artillery!
+                        target = find_best_target(art:position(), en.all_units, ai_idx, rng, {
+                            require_unengaged = true,
+                            prefer_high_value = true,
+                        })
+                        if bad_target and target and (target:strategic_value() or 0) < 750 then
+                            target = nil
+                        end
+                    end
+
+                    if target then
+                        local army = ai.armies_by_uid[auid]
+                        if lease_and_issue(army, art, cur_tick, 3, "arty_focus", function(uc)
+                            uc:attack_unit(target, true, false)
+                        end) then
+                            unit_ranged_stall[auid] = 0
+                            arty_retarget_cooldown[auid] = cur_tick + AEGIS_CONFIG.arty_retarget_cooldown_ticks
+                            aegis_log("Artillery " .. tostring(auid) .. " (" .. profile .. ") targeting " .. tostring(target:unique_ui_id()))
+                        end
                     end
                 end
             end
@@ -583,14 +726,25 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                     local u_pos = u:position()
                     local target, d = nil, 1e12
 
-                    -- Snap-dive unengaged enemy artillery within 160m even while moving on a flank arc
-                    if (not has_ranged_advantage) and #en.artillery_units > 0 then
-                        local arty_t, arty_d = find_best_target(u_pos, en.artillery_units, ai_idx, AEGIS_CONFIG.artillery_snap_dive_dist, {
-                            prefer_unengaged = true,
-                            prefer_artillery = true,
-                        })
-                        if arty_t and not arty_t:is_in_melee() then
-                            target, d = arty_t, arty_d
+                    -- Snap-dive unengaged enemy artillery (<=185m) OR exposed weak ranged infantry (<=135m) even on flank arcs
+                    if (not has_ranged_advantage) then
+                        if #en.artillery_units > 0 then
+                            local arty_t, arty_d = find_best_target(u_pos, en.artillery_units, ai_idx, 185, {
+                                require_unengaged = true,
+                                prefer_artillery = true,
+                            })
+                            if arty_t then
+                                target, d = arty_t, arty_d
+                            end
+                        end
+                        if (not target) and #en.ranged_inf_units > 0 then
+                            local rng_t, rng_d = find_best_target(u_pos, en.ranged_inf_units, ai_idx, 135, {
+                                require_unengaged = true,
+                                prefer_high_value = true,
+                            })
+                            if rng_t then
+                                target, d = rng_t, rng_d
+                            end
                         end
                     end
 
@@ -600,10 +754,14 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                         target, d = find_best_target(u_pos, pool, ai_idx, cav_max_dist, {
                             prefer_unengaged = true,
                             prefer_artillery = not has_ranged_advantage,
+                            prefer_soft_ranged = not has_ranged_advantage,
                             prefer_large = has_ranged_advantage,
                         })
                         if not target then
-                            target, d = find_best_target(u_pos, en.all_units, ai_idx, 160, { prefer_unengaged = true })
+                            target, d = find_best_target(u_pos, en.all_units, ai_idx, 160, {
+                                prefer_unengaged = true,
+                                prefer_soft_ranged = not has_ranged_advantage,
+                            })
                         end
                     end
 
@@ -630,6 +788,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                 local u_pos = u:position()
                 local target, d = find_best_target(u_pos, en.all_units, ai_idx, charge_dist, {
                     prefer_large = u:is_anti_cavalry_infantry(),
+                    prefer_soft_ranged = (not has_ranged_advantage) and (not u:is_anti_cavalry_infantry()),
                     prefer_multi_model = is_large_unit(u),
                 })
                 if target and d <= charge_dist then
@@ -730,6 +889,310 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             end
         end
     end
+
+    -- -----------------------------------------------------------------------
+    -- 7. TACTICAL SPELLCASTER CONTROLLER (All 365 Vanilla Spells + Safe Mod Fallback)
+    --    * Directional Wind/Breath line sweeps (perform_special_ability_ground + angle)
+    --    * Pinned-blob Bombardments & Vortexes (with friendly-fire exclusion)
+    --    * Single-Entity Lord/Monster Snipes (Spirit Leech, Fireball, Gaze of Mork)
+    --    * Wounded-Blob Healing & Active-Melee Buffs/Hexes with WoM Conservation
+    -- -----------------------------------------------------------------------
+    local catalog = _G.AEGIS_SPELL_CATALOG
+    if AEGIS_CONFIG.enable_spellcaster_ai and catalog then
+        local function make_pos(x, z)
+            return (battle_vector and battle_vector:new(x, 0, z)) or v(x, 0, z)
+        end
+
+        for i = 1, #ai.all_units do
+            local caster = ai.all_units[i]
+            local cuid = caster:unique_ui_id()
+            if caster:can_use_magic()
+                and not active_leases[cuid]
+                and (caster_cast_cooldown[cuid] or 0) <= cur_tick
+                and caster.owned_non_passive_special_abilities
+                and caster.can_perform_special_ability
+            then
+                local army = ai.armies_by_uid[cuid]
+                local wom = (army and army.winds_of_magic_current and army:winds_of_magic_current()) or 0
+                local wom_res = (army and army.winds_of_magic_reserve and army:winds_of_magic_reserve()) or 0
+                if wom >= 4 then
+                    local ok_list, raw_spells = pcall(function() return caster:owned_non_passive_special_abilities() end)
+                    if ok_list and type(raw_spells) == "table" and #raw_spells > 0 then
+                        local keys = {}
+                        local has_big_spell = false
+                        for s = 1, #raw_spells do
+                            local sk = raw_spells[s]
+                            local meta = catalog[sk]
+                            if meta then
+                                keys[#keys + 1] = sk
+                                if (meta.c == "wind" or meta.c == "aoe_gnd" or meta.c == "heal") and meta.m >= 10 then
+                                    has_big_spell = true
+                                end
+                            end
+                        end
+                        table.sort(keys) -- 100% deterministic MP evaluation order
+
+                        local conserve_wom = has_big_spell and (wom < 10) and (wom_res >= 10) and (ai.in_melee_count < 3)
+                        local c_pos = caster:position()
+                        local best_cast = nil -- { score, key, gnd, unit, pos, angle, width }
+
+                        for s = 1, #keys do
+                            local sk = keys[s]
+                            local meta = catalog[sk]
+                            local skip_low = conserve_wom and (meta.c == "hex" or meta.c == "buff" or meta.c == "buff_rng")
+                            if (not skip_low) and wom >= meta.m then
+                                local ok_can, can_cast = pcall(function() return caster:can_perform_special_ability(sk) end)
+                                if ok_can and can_cast then
+                                    -- Stay comfortably inside range (<=90% max) so caster never walks into melee to cast!
+                                    local safe_rng = math.max(50, math.min(meta.r * 0.90, meta.r - 12))
+
+                                    if meta.c == "heal" then
+                                        local best_u, best_sc = nil, 0
+                                        for f = 1, #ai.all_units do
+                                            local fu = ai.all_units[f]
+                                            local hp = fu:unary_hitpoints() or 1
+                                            if hp < 0.72 and dist2d(c_pos, fu:position()) <= safe_rng then
+                                                local sc = (1.0 - hp) * math.max(300, fu:strategic_value() or 500) * 0.18
+                                                if meta.a then
+                                                    local fp = fu:position()
+                                                    for f2 = 1, #ai.all_units do
+                                                        if f2 ~= f then
+                                                            local fu2 = ai.all_units[f2]
+                                                            local hp2 = fu2:unary_hitpoints() or 1
+                                                            if hp2 < 0.80 and dist2d(fp, fu2:position()) <= 30 then
+                                                                sc = sc + (1.0 - hp2) * 55
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                                if sc > best_sc then best_sc = sc; best_u = fu end
+                                            end
+                                        end
+                                        if best_u and best_sc >= 35 then
+                                            local total_sc = meta.p + best_sc
+                                            if (not best_cast) or total_sc > best_cast.score then
+                                                best_cast = { score = total_sc, key = sk, gnd = meta.g, unit = best_u, pos = best_u:position(), angle = 0, width = 12 }
+                                            end
+                                        end
+
+                                    elseif meta.c == "wind" and not caster:is_in_melee() then
+                                        -- Directional Wind/Breath sweep down enemy battle lines (zero friendly fire!)
+                                        local best_pos, best_ang, best_sc = nil, 0, 0
+                                        for e1 = 1, #en.all_units do
+                                            local u1 = en.all_units[e1]
+                                            if u1:is_visible_to_alliance(ai_idx) then
+                                                local p1 = u1:position()
+                                                if dist2d(c_pos, p1) <= safe_rng then
+                                                    local dir_x, dir_z = 0, 0
+                                                    local swept_men = u1:number_of_men_alive() or 1
+                                                    local partner_found = false
+                                                    for e2 = 1, #en.all_units do
+                                                        if e2 ~= e1 then
+                                                            local u2 = en.all_units[e2]
+                                                            if u2:is_visible_to_alliance(ai_idx) then
+                                                                local p2 = u2:position()
+                                                                local d12 = dist2d(p1, p2)
+                                                                if d12 >= 10 and d12 <= 48 then
+                                                                    local cand_dx = (p2:get_x() - p1:get_x()) / d12
+                                                                    local cand_dz = (p2:get_z() - p1:get_z()) / d12
+                                                                    local men_pair = (u1:number_of_men_alive() or 1) + (u2:number_of_men_alive() or 1)
+                                                                    if men_pair > swept_men then
+                                                                        swept_men = men_pair
+                                                                        dir_x, dir_z = cand_dx, cand_dz
+                                                                        partner_found = true
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                    if not partner_found then
+                                                        local dc = math.max(1, dist2d(c_pos, p1))
+                                                        dir_x = (p1:get_x() - c_pos:get_x()) / dc
+                                                        dir_z = (p1:get_z() - c_pos:get_z()) / dc
+                                                    end
+                                                    if swept_men >= 65 then
+                                                        -- Check 3 corridor samples (12m, 25m, 38m) for friendly fire!
+                                                        local ff_hit = false
+                                                        for step = 1, 3 do
+                                                            local sx = p1:get_x() + dir_x * (step * 12.5)
+                                                            local sz = p1:get_z() + dir_z * (step * 12.5)
+                                                            for f = 1, #ai.all_units do
+                                                                local fp = ai.all_units[f]:position()
+                                                                local fdx = fp:get_x() - sx
+                                                                local fdz = fp:get_z() - sz
+                                                                if (fdx * fdx + fdz * fdz) < (16 * 16) then
+                                                                    ff_hit = true
+                                                                    break
+                                                                end
+                                                            end
+                                                            if ff_hit then break end
+                                                        end
+                                                        if not ff_hit and swept_men > best_sc then
+                                                            best_sc = swept_men
+                                                            best_pos = make_pos(p1:get_x(), p1:get_z())
+                                                            best_ang = math.deg(math.atan2(dir_x, dir_z))
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        if best_pos and best_sc >= 65 then
+                                            local total_sc = meta.p + math.min(120, best_sc * 0.65)
+                                            if (not best_cast) or total_sc > best_cast.score then
+                                                best_cast = { score = total_sc, key = sk, gnd = true, pos = best_pos, angle = best_ang, width = 10 }
+                                            end
+                                        end
+
+                                    elseif meta.c == "aoe_gnd" and not caster:is_in_melee() then
+                                        -- Pinned-blob Bombardment / Vortex with strict friendly-fire exclusion
+                                        local best_pos, best_sc = nil, 0
+                                        for e1 = 1, #en.all_units do
+                                            local u1 = en.all_units[e1]
+                                            if u1:is_visible_to_alliance(ai_idx) then
+                                                local p1 = u1:position()
+                                                if dist2d(c_pos, p1) <= safe_rng then
+                                                    local cl_sc = 0
+                                                    for e2 = 1, #en.all_units do
+                                                        local u2 = en.all_units[e2]
+                                                        if u2:is_visible_to_alliance(ai_idx) and dist2d(p1, u2:position()) <= 28 then
+                                                            local men = u2:number_of_men_alive() or 1
+                                                            local pinned = (u2:is_in_melee() or not u2:is_moving_fast()) and 1.45 or 0.75
+                                                            cl_sc = cl_sc + (math.max(18, men) * pinned)
+                                                        end
+                                                    end
+                                                    if meta.ff then
+                                                        for f = 1, #ai.all_units do
+                                                            if dist2d(p1, ai.all_units[f]:position()) <= 24 then
+                                                                cl_sc = cl_sc - 140
+                                                            end
+                                                        end
+                                                    end
+                                                    if cl_sc > best_sc then
+                                                        best_sc = cl_sc
+                                                        best_pos = make_pos(p1:get_x(), p1:get_z())
+                                                    end
+                                                end
+                                            end
+                                        end
+                                        if best_pos and best_sc >= 85 then
+                                            local total_sc = meta.p + math.min(130, best_sc * 0.55)
+                                            if (not best_cast) or total_sc > best_cast.score then
+                                                best_cast = { score = total_sc, key = sk, gnd = true, pos = best_pos, angle = 0, width = 14 }
+                                            end
+                                        end
+
+                                    elseif meta.c == "snipe" and not caster:is_in_melee() then
+                                        -- Snipe high-value Single-Entity Lords, Heroes & Monsters
+                                        local best_u, best_sc = nil, 0
+                                        for e1 = 1, #en.all_units do
+                                            local u1 = en.all_units[e1]
+                                            if u1:is_visible_to_alliance(ai_idx) and dist2d(c_pos, u1:position()) <= safe_rng then
+                                                local init_m = (u1.initial_number_of_men and u1:initial_number_of_men()) or u1:number_of_men_alive() or 60
+                                                local hp = u1:unary_hitpoints() or 0
+                                                if (u1:is_commanding_unit() or init_m <= 4) and hp > 0.15 then
+                                                    local sc = (u1:strategic_value() or 900) * 0.08 + (u1:is_commanding_unit() and 35 or 15)
+                                                    if sc > best_sc then best_sc = sc; best_u = u1 end
+                                                end
+                                            end
+                                        end
+                                        if best_u then
+                                            local total_sc = meta.p + best_sc
+                                            if (not best_cast) or total_sc > best_cast.score then
+                                                best_cast = { score = total_sc, key = sk, gnd = false, unit = best_u }
+                                            end
+                                        end
+
+                                    elseif meta.c == "dmg_multi" and not caster:is_in_melee() then
+                                        local best_u, best_sc = nil, 0
+                                        for e1 = 1, #en.all_units do
+                                            local u1 = en.all_units[e1]
+                                            local men = u1:number_of_men_alive() or 1
+                                            if u1:is_visible_to_alliance(ai_idx) and men >= 40 and dist2d(c_pos, u1:position()) <= safe_rng then
+                                                local sc = men * 0.7 + (u1:strategic_value() or 400) * 0.03
+                                                if sc > best_sc then best_sc = sc; best_u = u1 end
+                                            end
+                                        end
+                                        if best_u then
+                                            local total_sc = meta.p + best_sc
+                                            if (not best_cast) or total_sc > best_cast.score then
+                                                best_cast = { score = total_sc, key = sk, gnd = false, unit = best_u }
+                                            end
+                                        end
+
+                                    elseif meta.c == "hex" then
+                                        local best_u, best_sc = nil, 0
+                                        for e1 = 1, #en.all_units do
+                                            local u1 = en.all_units[e1]
+                                            if u1:is_visible_to_alliance(ai_idx) and u1:is_in_melee() and dist2d(c_pos, u1:position()) <= safe_rng then
+                                                local sc = (u1:strategic_value() or 500) * 0.06
+                                                if meta.a then
+                                                    local p1 = u1:position()
+                                                    for e2 = 1, #en.all_units do
+                                                        if e2 ~= e1 and en.all_units[e2]:is_in_melee() and dist2d(p1, en.all_units[e2]:position()) <= 28 then
+                                                            sc = sc + 28
+                                                        end
+                                                    end
+                                                end
+                                                if sc > best_sc then best_sc = sc; best_u = u1 end
+                                            end
+                                        end
+                                        if best_u then
+                                            local total_sc = meta.p + best_sc
+                                            if (not best_cast) or total_sc > best_cast.score then
+                                                best_cast = { score = total_sc, key = sk, gnd = meta.g, unit = best_u, pos = best_u:position(), angle = 0, width = 12 }
+                                            end
+                                        end
+
+                                    elseif meta.c == "buff" or meta.c == "buff_rng" then
+                                        local best_u, best_sc = nil, 0
+                                        local pool = (meta.c == "buff_rng") and ai.ranged_units or ai.all_units
+                                        for f = 1, #pool do
+                                            local fu = pool[f]
+                                            local active = (meta.c == "buff_rng") and (not fu:is_in_melee() and (fu:ammo_left() or 0) > 2) or fu:is_in_melee()
+                                            if active and dist2d(c_pos, fu:position()) <= safe_rng then
+                                                local sc = (fu:strategic_value() or 500) * 0.06
+                                                if meta.a then
+                                                    local fp = fu:position()
+                                                    for f2 = 1, #pool do
+                                                        if f2 ~= f and dist2d(fp, pool[f2]:position()) <= 28 then
+                                                            sc = sc + 25
+                                                        end
+                                                    end
+                                                end
+                                                if sc > best_sc then best_sc = sc; best_u = fu end
+                                            end
+                                        end
+                                        if best_u then
+                                            local total_sc = meta.p + best_sc
+                                            if (not best_cast) or total_sc > best_cast.score then
+                                                best_cast = { score = total_sc, key = sk, gnd = meta.g, unit = best_u, pos = best_u:position(), angle = 0, width = 12 }
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+
+                        if best_cast then
+                            local ok_cast = lease_and_issue(army, caster, cur_tick, 2, "spell_cast", function(uc)
+                                if best_cast.gnd and best_cast.pos then
+                                    uc:perform_special_ability_ground(best_cast.key, best_cast.pos, best_cast.angle or 0, best_cast.width or 12)
+                                elseif best_cast.unit then
+                                    uc:perform_special_ability(best_cast.key, best_cast.unit)
+                                else
+                                    uc:perform_special_ability(best_cast.key)
+                                end
+                            end)
+                            if ok_cast then
+                                caster_cast_cooldown[cuid] = cur_tick + AEGIS_CONFIG.caster_cast_cooldown_ticks
+                                aegis_log("Caster " .. tostring(cuid) .. " cast " .. tostring(best_cast.key) .. " score=" .. tostring(math.floor(best_cast.score)))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
 end
 
 local function maintain_active_leases(cur_tick)
@@ -746,7 +1209,7 @@ local function maintain_active_leases(cur_tick)
             local u = entry.unit
             if not is_unit_combat_viable(u) then
                 release_lease(uid, cur_tick, "nonviable")
-            elseif u:is_in_melee() and entry.role ~= "lord_safety" then
+            elseif u:is_in_melee() and entry.role ~= "lord_safety" and entry.role ~= "spell_cast" then
                 release_lease(uid, cur_tick, "melee_engaged")
             elseif cur_tick >= entry.expires_tick then
                 release_lease(uid, cur_tick, "ttl_expired")
