@@ -53,10 +53,23 @@ local AEGIS_CONFIG = {
     backline_cav_response_dist    = 175,   -- Friendly cavalry responds up to 175m to save backline
     backline_inf_response_dist    = 100,   -- Friendly infantry responds up to 100m to save backline
     ranged_stall_ticks_required   = 4,     -- Require 4 idle ticks (6s) w/ zero shots before nudging ranged
-    arty_retarget_cooldown_ticks  = 6,     -- 6 ticks * 1.5s = 9s between artillery target corrections (preserves reloads)
+    arty_fire_lease_ticks         = 8,     -- 8 ticks * 1.5s = 12s steady fire lock (2+ uninterrupted salvos)
+    arty_retarget_cooldown_ticks  = 2,     -- 2 ticks * 1.5s = 3s brief handoff before next steady target lock
     lord_overextend_dist          = 120,   -- Pull back solo fragile lord >120m ahead of army
     debug_log                     = false,
 }
+
+local logged_tick_errors = 0
+local function aegis_error_log(msg)
+    if logged_tick_errors < 5 then
+        logged_tick_errors = logged_tick_errors + 1
+        if ModLog then
+            ModLog("[AegisBattleAI][ERR] " .. tostring(msg))
+        elseif out then
+            out("[AegisBattleAI][ERR] " .. tostring(msg))
+        end
+    end
+end
 
 local function aegis_log(msg)
     if AEGIS_CONFIG.debug_log then
@@ -107,6 +120,7 @@ local unit_ranged_stall = {}
 local unit_last_ammo = {}
 local arty_retarget_cooldown = {}
 local caster_cast_cooldown = {}
+AEGIS_LAST_ARTY_TARGET = {} -- Safe read-only diagnostic map [uid] = { profile, target_type, target_men }
 
 local function dist2d(pos_a, pos_b)
     local dx = pos_a:get_x() - pos_b:get_x()
@@ -133,58 +147,33 @@ local function is_artillery_unit(u)
     return u:is_artillery() or u:is_fixed_artillery() or u:is_unlimbered_artillery() or u:is_limbered_artillery()
 end
 
--- Classifies artillery into 3 distinct tactical profiles across vanilla AND modded units:
---   1. "precision_anti_large"  (Cannons, Bolt Throwers, Luminarks, Warp Lightning, Little Grom)
---   2. "scatter_anti_infantry" (Helstorms, Mortars, Catapults, Rockets, Trebuchets, Flame/Magma Cannons)
---   3. "multi_purpose_ap"      (Hellcannons, Doom Divers, Organ Guns, Helblasters, Dreadquakes, Caskets, Cygors, & unknown modded artillery)
+-- Classifies artillery into 3 distinct tactical profiles using 100% stack-safe numeric APIs
+-- (deliberately avoids battle_unit:type(), which corrupts WH3 9.0.6's Lua stack inside battle timer callbacks!):
+--   1. "scatter_anti_infantry" (Helstorms, Fire Rain Rockets, Mortars, Catapults — high burst ammo >= 130 or mid-range <= 390m)
+--   2. "precision_anti_large"  (Great Cannons, Dwarf Cannons, Carronades, Bolt Throwers, Warp Lightning — long-range >= 400m & low precision ammo <= 105, sv < 1300)
+--   3. "multi_purpose_ap"      (Hellcannons, Dreadquakes, Caskets, Queen Bess, Steam Tanks, Cygors, & elite/modded hybrids — high value >= 1300 or mid-ammo 106..129)
 local function get_artillery_profile(u)
-    local utype = (u.type and string.lower(tostring(u:type() or ""))) or ""
-    -- 1. Multi-purpose / guided / high-AP volley artillery (effective vs BOTH elite infantry AND single-entity monsters!)
-    if string.find(utype, "hellcannon", 1, true)
-        or string.find(utype, "doom_diver", 1, true)
-        or string.find(utype, "organ_gun", 1, true)
-        or string.find(utype, "helblaster", 1, true)
-        or string.find(utype, "dreadquake", 1, true)
-        or string.find(utype, "casket", 1, true)
-        or string.find(utype, "cygor", 1, true)
-        or string.find(utype, "queen_bess", 1, true)
-        or string.find(utype, "steam_tank", 1, true)
-    then
-        return "multi_purpose_ap"
-    end
-    -- 2. Precision direct-fire / anti-large / counter-battery pieces
-    if string.find(utype, "great_cannon", 1, true)
-        or string.find(utype, "warp_lightning", 1, true)
-        or string.find(utype, "carronade", 1, true)
-        or string.find(utype, "bolt_thrower", 1, true)
-        or string.find(utype, "luminark", 1, true)
-        or string.find(utype, "little_grom", 1, true)
-        or string.find(utype, "grand_cannon", 1, true)
-        or string.find(utype, "ironblaster", 1, true)
-        or string.find(utype, "skullcannon", 1, true)
-        or string.find(utype, "bone_giant", 1, true)
-        or (string.find(utype, "cannon", 1, true)
-            and not string.find(utype, "flame_cannon", 1, true)
-            and not string.find(utype, "magma_cannon", 1, true))
-    then
-        return "precision_anti_large"
-    end
-    -- 3. Area-splash / scatter / anti-infantry pieces (poor single-entity accuracy; devastating vs dense infantry)
-    if string.find(utype, "helstorm", 1, true)
-        or string.find(utype, "rocket", 1, true)
-        or string.find(utype, "mortar", 1, true)
-        or string.find(utype, "catapult", 1, true)
-        or string.find(utype, "lobber", 1, true)
-        or string.find(utype, "trebuchet", 1, true)
-        or string.find(utype, "grudge_thrower", 1, true)
-        or string.find(utype, "plagueclaw", 1, true)
-        or string.find(utype, "flame_cannon", 1, true)
-        or string.find(utype, "magma_cannon", 1, true)
-        or string.find(utype, "deathshrieker", 1, true)
-    then
+    local rng   = u:missile_range() or 300
+    local sammo = u:starting_ammo() or u:ammo_left() or 100
+    local sv    = u:strategic_value() or 900
+    local men   = u:initial_number_of_men() or u:number_of_men_alive() or 16
+
+    -- 1. High-burst / rocket / volley / mortar batteries (e.g., Helstorm starting_ammo=264, Mortars/Catapults rng<=390)
+    if sammo >= 130 then
         return "scatter_anti_infantry"
     end
-    -- Safe default for unknown/modded artillery: multi-purpose (never blindly blocks valid elite targets!)
+    -- 2. Elite / monstrous / guided multi-purpose artillery (Hellcannon, Dreadquake, Queen Bess, Casket, Cygor, Steam Tank)
+    if sv >= 1300 or men <= 10 then
+        return "multi_purpose_ap"
+    end
+    -- 3. Long-range precision single-shot cannons (Great Cannon starting_ammo=88 @ 450m, Dwarf Cannon, Warp Lightning, Bolt Throwers)
+    if rng >= 400 and sammo <= 105 then
+        return "precision_anti_large"
+    end
+    -- 4. Shorter-range indirect mortars/catapults/lobbers
+    if rng <= 395 and sammo >= 70 then
+        return "scatter_anti_infantry"
+    end
     return "multi_purpose_ap"
 end
 
@@ -196,13 +185,13 @@ end
 
 local function is_large_unit(u)
     if u:is_cavalry() or u:is_chariot() or u:is_war_beasts() or u:can_fly() then return true end
-    local init_men = (u.initial_number_of_men and u:initial_number_of_men()) or u:number_of_men_alive() or 60
+    local init_men = u:initial_number_of_men() or u:number_of_men_alive() or 60
     return (not u:is_commanding_unit()) and (not is_artillery_unit(u)) and (not u:can_use_magic()) and init_men > 1 and init_men <= 24
 end
 
 local function is_fragile_caster_hero(u)
     if not u:can_use_magic() then return false end
-    local init_men = (u.initial_number_of_men and u:initial_number_of_men()) or u:number_of_men_alive() or 1
+    local init_men = u:initial_number_of_men() or u:number_of_men_alive() or 1
     return init_men <= 1
 end
 
@@ -235,7 +224,7 @@ local function release_all_leases(cur_tick)
     end
 end
 
-local function lease_and_issue(army, unit, cur_tick, lease_ticks, role, order_fn)
+local function lease_and_issue(army, unit, cur_tick, lease_ticks, role, order_fn, target_unit)
     local uid = unit:unique_ui_id()
     if active_leases[uid] then return false end
     if (release_cooldowns[uid] or 0) > cur_tick then return false end
@@ -263,6 +252,7 @@ local function lease_and_issue(army, unit, cur_tick, lease_ticks, role, order_fn
     active_leases[uid] = {
         uc = uc,
         unit = unit,
+        target = target_unit,
         expires_tick = cur_tick + (lease_ticks or AEGIS_CONFIG.lease_ticks),
         role = role,
     }
@@ -363,7 +353,7 @@ local function scan_alliance(alliance)
 end
 
 -- Role-aware target selector (lower score = higher priority)
-local function find_best_target(source_pos, target_list, ai_alliance_idx, max_dist, opts)
+local function find_best_target(source_pos, target_list, ai_alliance, max_dist, opts)
     opts = opts or {}
     local best = nil
     local best_score = 1e12
@@ -371,7 +361,7 @@ local function find_best_target(source_pos, target_list, ai_alliance_idx, max_di
 
     for i = 1, #target_list do
         local t = target_list[i]
-        if is_unit_combat_viable(t) and t:is_visible_to_alliance(ai_alliance_idx) then
+        if is_unit_combat_viable(t) and not t:is_hidden() then
             if not (opts.require_unengaged and t:is_in_melee()) then
             local d = dist2d(source_pos, t:position())
             if (not max_dist) or d <= max_dist then
@@ -393,7 +383,7 @@ local function find_best_target(source_pos, target_list, ai_alliance_idx, max_di
                     score = score - 40
                 end
                 if opts.prefer_single_or_monster then
-                    local init_m = (t.initial_number_of_men and t:initial_number_of_men()) or t:number_of_men_alive() or 60
+                    local init_m = t:initial_number_of_men() or t:number_of_men_alive() or 60
                     local sv = t:strategic_value() or 400
                     if is_artillery_unit(t) then
                         score = score - 95 -- Prime counter-battery target for Cannons!
@@ -508,7 +498,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local detect_dist = is_arty and AEGIS_CONFIG.backline_arty_threat_dist or AEGIS_CONFIG.backline_threat_dist
             local threatened = r:is_left_flank_threatened() or r:is_right_flank_threatened() or r:is_rear_flank_threatened()
             local r_pos = r:position()
-            local attacker, att_d = find_best_target(r_pos, en.all_units, ai_idx, detect_dist, { prefer_large = true })
+            local attacker, att_d = find_best_target(r_pos, en.all_units, ai_alliance, detect_dist, { prefer_large = true })
             if attacker and (threatened or r:is_in_melee() or (is_arty and att_d <= detect_dist) or (is_large_unit(attacker) and att_d <= AEGIS_CONFIG.backline_threat_dist)) then
                 backline_under_threat = true
                 local best_def = nil
@@ -568,7 +558,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local ammo = u:ammo_left() or 0
             local prev_ammo = unit_last_ammo[uid]
             unit_last_ammo[uid] = ammo
-            local moving = u.is_moving and u:is_moving() or false
+            local moving = u:is_moving() or false
             if (prev_ammo ~= nil and ammo < prev_ammo) or u:is_in_melee() or moving or not u:is_idle() then
                 unit_ranged_stall[uid] = 0
                 return false
@@ -577,81 +567,74 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             return unit_ranged_stall[uid] >= AEGIS_CONFIG.ranged_stall_ticks_required
         end
 
-        -- 2A. 3-Tier Role-Aware Artillery Target Selection (Zero Reload-Disruption!)
-        --     * scatter_anti_infantry (Helstorms, Mortars, Catapults): Redirects off lone single entities (<=4 men)
-        --       onto dense multi-model infantry (>=40 men).
-        --     * precision_anti_large (Great Cannons, Bolt Throwers, Warp Lightning): Redirects off cheap chaff
-        --       onto high-value monsters/Lords, large units, & counter-battery artillery.
+        -- 2A. 3-Tier Role-Aware Artillery Target Selection (100% Safe APIs — zero current_target() stack bugs!)
+        --     * scatter_anti_infantry (Helstorms, Mortars, Catapults): Proactively holds a steady 12s fire-lock
+        --       onto dense unengaged multi-model infantry (>=40 men) inside 96% range — NEVER locks onto lone Lords/Giants!
+        --     * precision_anti_large (Great Cannons, Bolt Throwers, Warp Lightning): Proactively holds a steady 12s
+        --       fire-lock onto high-value Monsters/Giants/Lords/Large Cav/Enemy Artillery inside 96% range!
         --     * multi_purpose_ap (Hellcannons, Doom Divers, Organ Guns, Helblasters, unknown modded arty):
-        --       Effective against BOTH elite infantry AND single-entity monsters! Never interrupts valid elite/monster
-        --       targets; only redirects if wasting ammo on cheap low-value chaff (sv < 450) when elites (>=750) exist.
+        --       Leaves native Fire-at-Will completely free to engage BOTH elite infantry AND single-entity monsters;
+        --       only steps in if genuinely stalled for 4+ ticks with zero ammo spent!
         for i = 1, #ai.artillery_units do
             local art = ai.artillery_units[i]
             if is_ranged_unit(art) and not art:is_in_melee() and not active_leases[art:unique_ui_id()] then
                 local auid = art:unique_ui_id()
                 local profile = get_artillery_profile(art)
                 local stalled = is_truly_stalled_ranged(art)
-                local bad_target = false
+                local needs_lock = stalled
 
-                -- Check current_target() for obvious role mismatches (respecting 9s cooldown so reloads aren't interrupted)
-                if (not stalled) and (arty_retarget_cooldown[auid] or 0) <= cur_tick and art.current_target then
-                    local ok_ct, ct = pcall(function() return art:current_target() end)
-                    if ok_ct and ct and is_unit_combat_viable(ct) then
-                        local ct_men = ct:number_of_men_alive() or 1
-                        local ct_sv  = ct:strategic_value() or 400
-                        if profile == "scatter_anti_infantry" and ct_men <= 4 then
-                            bad_target = true -- Helstorm/Mortar wasting rockets on a lone Giant/Lord/Hero!
-                        elseif profile == "precision_anti_large" and ct_men >= 70 and ct_sv < 550 and not is_large_unit(ct) then
-                            bad_target = true -- Cannon wasting shots on cheap Goblin/Skavenslave chaff!
-                        elseif profile == "multi_purpose_ap" and ct_sv < 450 and not is_artillery_unit(ct) then
-                            bad_target = true -- Hellcannon/Organ Gun/Doom Diver wasting AP shots on cheap chaff!
-                        end
+                if (not needs_lock) and (arty_retarget_cooldown[auid] or 0) <= cur_tick then
+                    if profile == "scatter_anti_infantry" or profile == "precision_anti_large" then
+                        needs_lock = true
                     end
                 end
 
-                if stalled or bad_target then
-                    local rng = (art:missile_range() or 300) * 0.88
+                if needs_lock then
+                    local max_rng = (art:missile_range() or 300) * 0.96
                     local target = nil
                     if profile == "precision_anti_large" then
-                        target = find_best_target(art:position(), en.all_units, ai_idx, rng, {
+                        target = find_best_target(art:position(), en.all_units, ai_alliance, max_rng, {
                             require_unengaged = true,
                             prefer_single_or_monster = true,
                             prefer_high_value = true,
                         })
-                        if bad_target and target then
-                            local tm = (target.initial_number_of_men and target:initial_number_of_men()) or target:number_of_men_alive() or 60
+                        if (not stalled) and target then
+                            local tm = target:initial_number_of_men() or target:number_of_men_alive() or 60
                             if not (is_artillery_unit(target) or is_large_unit(target) or tm <= 16) then
                                 target = nil
                             end
                         end
                     elseif profile == "scatter_anti_infantry" then
-                        target = find_best_target(art:position(), en.all_units, ai_idx, rng, {
+                        target = find_best_target(art:position(), en.all_units, ai_alliance, max_rng, {
                             require_unengaged = true,
                             prefer_multi_model = true,
                             prefer_high_value = true,
                         })
-                        if bad_target and target and (target:number_of_men_alive() or 1) < 40 then
+                        -- Helstorms/Mortars/Catapults NEVER explicitly lock onto single-entity or tiny units (<40 men)!
+                        if target and (target:number_of_men_alive() or 1) < 40 then
                             target = nil
                         end
                     else
-                        -- multi_purpose_ap: shoots highest-value unengaged elites, monsters, OR artillery!
-                        target = find_best_target(art:position(), en.all_units, ai_idx, rng, {
+                        -- multi_purpose_ap (stalled only): shoot highest-value unengaged elite, monster, or artillery
+                        target = find_best_target(art:position(), en.all_units, ai_alliance, max_rng, {
                             require_unengaged = true,
                             prefer_high_value = true,
                         })
-                        if bad_target and target and (target:strategic_value() or 0) < 750 then
-                            target = nil
-                        end
                     end
 
                     if target then
                         local army = ai.armies_by_uid[auid]
-                        if lease_and_issue(army, art, cur_tick, 3, "arty_focus", function(uc)
+                        if lease_and_issue(army, art, cur_tick, AEGIS_CONFIG.arty_fire_lease_ticks, "arty_focus", function(uc)
                             uc:attack_unit(target, true, false)
-                        end) then
+                        end, target) then
                             unit_ranged_stall[auid] = 0
-                            arty_retarget_cooldown[auid] = cur_tick + AEGIS_CONFIG.arty_retarget_cooldown_ticks
-                            aegis_log("Artillery " .. tostring(auid) .. " (" .. profile .. ") targeting " .. tostring(target:unique_ui_id()))
+                            arty_retarget_cooldown[auid] = cur_tick + AEGIS_CONFIG.arty_fire_lease_ticks + AEGIS_CONFIG.arty_retarget_cooldown_ticks
+                            AEGIS_LAST_ARTY_TARGET[auid] = {
+                                profile = profile,
+                                target_uid = target:unique_ui_id(),
+                                target_men = target:number_of_men_alive() or 0,
+                            }
+                            aegis_log("Artillery " .. tostring(auid) .. " (" .. profile .. ") locked onto " .. tostring(target:unique_ui_id()))
                         end
                     end
                 end
@@ -664,7 +647,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local r_inf = ai.ranged_inf_units[i]
             if is_truly_stalled_ranged(r_inf) then
                 local rng = (r_inf:missile_range() or 120) * 0.85
-                local target = find_best_target(r_inf:position(), en.all_units, ai_idx, rng, {
+                local target = find_best_target(r_inf:position(), en.all_units, ai_alliance, rng, {
                     require_unengaged = true,
                     prefer_large = true,
                     prefer_high_value = true,
@@ -688,7 +671,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local rc = ai.ranged_cav_units[i]
             if is_truly_stalled_ranged(rc) then
                 local rng = (rc:missile_range() or 110) + 30
-                local target = find_best_target(rc:position(), en.all_units, ai_idx, rng, {
+                local target = find_best_target(rc:position(), en.all_units, ai_alliance, rng, {
                     require_unengaged = true,
                     prefer_high_value = true,
                 })
@@ -729,7 +712,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                     -- Snap-dive unengaged enemy artillery (<=185m) OR exposed weak ranged infantry (<=135m) even on flank arcs
                     if (not has_ranged_advantage) then
                         if #en.artillery_units > 0 then
-                            local arty_t, arty_d = find_best_target(u_pos, en.artillery_units, ai_idx, 185, {
+                            local arty_t, arty_d = find_best_target(u_pos, en.artillery_units, ai_alliance, 185, {
                                 require_unengaged = true,
                                 prefer_artillery = true,
                             })
@@ -738,7 +721,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                             end
                         end
                         if (not target) and #en.ranged_inf_units > 0 then
-                            local rng_t, rng_d = find_best_target(u_pos, en.ranged_inf_units, ai_idx, 135, {
+                            local rng_t, rng_d = find_best_target(u_pos, en.ranged_inf_units, ai_alliance, 135, {
                                 require_unengaged = true,
                                 prefer_high_value = true,
                             })
@@ -751,14 +734,14 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                     -- Otherwise charge exposed ranged/flanks (or nearby enemy cav/monsters if defending) when idling or walking
                     if (not target) and (u:is_idle() or not u:is_moving_fast()) then
                         local pool = has_ranged_advantage and en.all_units or priority_pool
-                        target, d = find_best_target(u_pos, pool, ai_idx, cav_max_dist, {
+                        target, d = find_best_target(u_pos, pool, ai_alliance, cav_max_dist, {
                             prefer_unengaged = true,
                             prefer_artillery = not has_ranged_advantage,
                             prefer_soft_ranged = not has_ranged_advantage,
                             prefer_large = has_ranged_advantage,
                         })
                         if not target then
-                            target, d = find_best_target(u_pos, en.all_units, ai_idx, 160, {
+                            target, d = find_best_target(u_pos, en.all_units, ai_alliance, 160, {
                                 prefer_unengaged = true,
                                 prefer_soft_ranged = not has_ranged_advantage,
                             })
@@ -786,7 +769,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local u = ai.melee_units[i]
             if not u:is_in_melee() and not active_leases[u:unique_ui_id()] and (u:is_idle() or not u:is_moving_fast()) then
                 local u_pos = u:position()
-                local target, d = find_best_target(u_pos, en.all_units, ai_idx, charge_dist, {
+                local target, d = find_best_target(u_pos, en.all_units, ai_alliance, charge_dist, {
                     prefer_large = u:is_anti_cavalry_infantry(),
                     prefer_soft_ranged = (not has_ranged_advantage) and (not u:is_anti_cavalry_infantry()),
                     prefer_multi_model = is_large_unit(u),
@@ -812,7 +795,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local u = ai.melee_units[i]
             if not u:is_in_melee() and not u:is_moving_fast() and not active_leases[u:unique_ui_id()] then
                 local u_pos = u:position()
-                local target, d = find_best_target(u_pos, en.all_units, ai_idx, nil, {})
+                local target, d = find_best_target(u_pos, en.all_units, ai_alliance, nil, {})
                 if target and d > AEGIS_CONFIG.infantry_charge_dist and (u:is_idle() or not u:is_moving_fast()) then
                     local army = ai.armies_by_uid[u:unique_ui_id()]
                     local ok = lease_and_issue(army, u, cur_tick, 5, "ranged_rush", function(uc)
@@ -878,7 +861,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                 local fragile = u:can_use_magic() or (u:unary_hitpoints() < 0.55)
                 if fragile then
                     local d_from_core = dist2d(u:position(), ai.core_centroid)
-                    local near_enemy, d_en = find_best_target(u:position(), en.all_units, ai_idx, 140, {})
+                    local near_enemy, d_en = find_best_target(u:position(), en.all_units, ai_alliance, 140, {})
                     if d_from_core > AEGIS_CONFIG.lord_overextend_dist and near_enemy and d_en < 130 then
                         local army = ai.armies_by_uid[u:unique_ui_id()]
                         lease_and_issue(army, u, cur_tick, 4, "lord_safety", function(uc)
@@ -909,12 +892,10 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             if caster:can_use_magic()
                 and not active_leases[cuid]
                 and (caster_cast_cooldown[cuid] or 0) <= cur_tick
-                and caster.owned_non_passive_special_abilities
-                and caster.can_perform_special_ability
             then
                 local army = ai.armies_by_uid[cuid]
-                local wom = (army and army.winds_of_magic_current and army:winds_of_magic_current()) or 0
-                local wom_res = (army and army.winds_of_magic_reserve and army:winds_of_magic_reserve()) or 0
+                local wom = (army and army:winds_of_magic_current()) or 0
+                local wom_res = (army and army:winds_of_magic_reserve()) or 0
                 if wom >= 4 then
                     local ok_list, raw_spells = pcall(function() return caster:owned_non_passive_special_abilities() end)
                     if ok_list and type(raw_spells) == "table" and #raw_spells > 0 then
@@ -980,7 +961,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                                         local best_pos, best_ang, best_sc = nil, 0, 0
                                         for e1 = 1, #en.all_units do
                                             local u1 = en.all_units[e1]
-                                            if u1:is_visible_to_alliance(ai_idx) then
+                                            if not u1:is_hidden() then
                                                 local p1 = u1:position()
                                                 if dist2d(c_pos, p1) <= safe_rng then
                                                     local dir_x, dir_z = 0, 0
@@ -989,7 +970,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                                                     for e2 = 1, #en.all_units do
                                                         if e2 ~= e1 then
                                                             local u2 = en.all_units[e2]
-                                                            if u2:is_visible_to_alliance(ai_idx) then
+                                                            if not u2:is_hidden() then
                                                                 local p2 = u2:position()
                                                                 local d12 = dist2d(p1, p2)
                                                                 if d12 >= 10 and d12 <= 48 then
@@ -1048,13 +1029,13 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                                         local best_pos, best_sc = nil, 0
                                         for e1 = 1, #en.all_units do
                                             local u1 = en.all_units[e1]
-                                            if u1:is_visible_to_alliance(ai_idx) then
+                                            if not u1:is_hidden() then
                                                 local p1 = u1:position()
                                                 if dist2d(c_pos, p1) <= safe_rng then
                                                     local cl_sc = 0
                                                     for e2 = 1, #en.all_units do
                                                         local u2 = en.all_units[e2]
-                                                        if u2:is_visible_to_alliance(ai_idx) and dist2d(p1, u2:position()) <= 28 then
+                                                        if (not u2:is_hidden()) and dist2d(p1, u2:position()) <= 28 then
                                                             local men = u2:number_of_men_alive() or 1
                                                             local pinned = (u2:is_in_melee() or not u2:is_moving_fast()) and 1.45 or 0.75
                                                             cl_sc = cl_sc + (math.max(18, men) * pinned)
@@ -1086,8 +1067,8 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                                         local best_u, best_sc = nil, 0
                                         for e1 = 1, #en.all_units do
                                             local u1 = en.all_units[e1]
-                                            if u1:is_visible_to_alliance(ai_idx) and dist2d(c_pos, u1:position()) <= safe_rng then
-                                                local init_m = (u1.initial_number_of_men and u1:initial_number_of_men()) or u1:number_of_men_alive() or 60
+                                            if (not u1:is_hidden()) and dist2d(c_pos, u1:position()) <= safe_rng then
+                                                local init_m = u1:initial_number_of_men() or u1:number_of_men_alive() or 60
                                                 local hp = u1:unary_hitpoints() or 0
                                                 if (u1:is_commanding_unit() or init_m <= 4) and hp > 0.15 then
                                                     local sc = (u1:strategic_value() or 900) * 0.08 + (u1:is_commanding_unit() and 35 or 15)
@@ -1107,7 +1088,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                                         for e1 = 1, #en.all_units do
                                             local u1 = en.all_units[e1]
                                             local men = u1:number_of_men_alive() or 1
-                                            if u1:is_visible_to_alliance(ai_idx) and men >= 40 and dist2d(c_pos, u1:position()) <= safe_rng then
+                                            if (not u1:is_hidden()) and men >= 40 and dist2d(c_pos, u1:position()) <= safe_rng then
                                                 local sc = men * 0.7 + (u1:strategic_value() or 400) * 0.03
                                                 if sc > best_sc then best_sc = sc; best_u = u1 end
                                             end
@@ -1123,7 +1104,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                                         local best_u, best_sc = nil, 0
                                         for e1 = 1, #en.all_units do
                                             local u1 = en.all_units[e1]
-                                            if u1:is_visible_to_alliance(ai_idx) and u1:is_in_melee() and dist2d(c_pos, u1:position()) <= safe_rng then
+                                            if (not u1:is_hidden()) and u1:is_in_melee() and dist2d(c_pos, u1:position()) <= safe_rng then
                                                 local sc = (u1:strategic_value() or 500) * 0.06
                                                 if meta.a then
                                                     local p1 = u1:position()
@@ -1211,6 +1192,8 @@ local function maintain_active_leases(cur_tick)
                 release_lease(uid, cur_tick, "nonviable")
             elseif u:is_in_melee() and entry.role ~= "lord_safety" and entry.role ~= "spell_cast" then
                 release_lease(uid, cur_tick, "melee_engaged")
+            elseif entry.role == "arty_focus" and entry.target and ((not is_unit_combat_viable(entry.target)) or entry.target:is_in_melee()) then
+                release_lease(uid, cur_tick, "arty_target_engaged_or_dead")
             elseif cur_tick >= entry.expires_tick then
                 release_lease(uid, cur_tick, "ttl_expired")
             end
@@ -1241,7 +1224,7 @@ local function aegis_battle_tick()
         process_ai_alliance(2, a2, a1, sim_tick, is_siege)
     end)
     if not ok then
-        aegis_log("Tick error (safely isolated): " .. tostring(err))
+        aegis_error_log("Tick error (safely isolated): " .. tostring(err))
     end
 end
 

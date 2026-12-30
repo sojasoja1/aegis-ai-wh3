@@ -56,6 +56,7 @@ local function make_unit(cfg)
         _init_men = cfg.init_men or cfg.men or 100,
         _range = cfg.range or 0,
         _ammo = cfg.ammo or 0,
+        _start_ammo = cfg.start_ammo or cfg.ammo or 0,
         _val = cfg.val or 500,
         _fast_spd = cfg.fast_spd or 4.0,
         _is_arty = cfg.is_arty or false,
@@ -91,6 +92,7 @@ local function make_unit(cfg)
     function u:unary_hitpoints() return self._hp end
     function u:missile_range() return self._range end
     function u:ammo_left() return self._ammo end
+    function u:starting_ammo() return self._start_ammo end
     function u:strategic_value() return self._val end
     function u:fast_speed() return self._fast_spd end
     function u:is_artillery() return self._is_arty end
@@ -112,7 +114,11 @@ local function make_unit(cfg)
     function u:is_left_flank_threatened() return false end
     function u:is_right_flank_threatened() return false end
     function u:is_rear_flank_threatened() return self._rear_threat end
-    function u:is_visible_to_alliance() return true end
+    function u:is_hidden() return false end
+    function u:is_visible_to_alliance(alliance)
+        assert_true(type(alliance) == "table" and alliance.armies ~= nil, "is_visible_to_alliance MUST receive a battle_alliance object, not an integer!")
+        return true
+    end
     function u:is_ai_controlled() return self._ai end
     function u:is_player_controlled() return self._player end
     function u:is_script_controlled() return self._scripted end
@@ -387,8 +393,8 @@ run_test("11. Zero-Disruption Ranged Focus-Fire ignores actively firing artiller
     local en_inf  = make_unit({ uid = 102, x = 15, z = 105, men = 90, init_men = 90, val = 800, ai = false, player = true })
     local en_cav  = make_unit({ uid = 103, x = 60, z = 150, men = 45, init_men = 45, is_cav = true, val = 850, ai = false, player = true })
 
-    local ai_arty_active  = make_unit({ uid = 200, x = -20, z = 350, range = 440, ammo = 25, is_arty = true, unit_type = "wh_main_emp_art_helstorm_rocket_battery", idle = true })
-    local ai_arty_stalled = make_unit({ uid = 201, x = 0, z = 350, range = 440, ammo = 25, is_arty = true, unit_type = "wh_main_emp_art_helstorm_rocket_battery", idle = true })
+    local ai_arty_active  = make_unit({ uid = 200, x = -20, z = 350, range = 440, ammo = 100, start_ammo = 100, val = 1400, is_arty = true, idle = true })
+    local ai_arty_stalled = make_unit({ uid = 201, x = 0, z = 350, range = 440, ammo = 100, start_ammo = 100, val = 1400, is_arty = true, idle = true })
     local ai_gun          = make_unit({ uid = 202, x = 55, z = 255, range = 145, ammo = 20, idle = true })
     local ai_outr         = make_unit({ uid = 203, x = 90, z = 255, range = 130, ammo = 20, is_cav = true, fast_spd = 8.4, idle = true })
 
@@ -402,8 +408,8 @@ run_test("11. Zero-Disruption Ranged Focus-Fire ignores actively firing artiller
     tick(1); ai_arty_active._ammo = 22
     assert_true(not has_order(orders, "attack_unit", 201), "Must NOT interrupt artillery before 4 consecutive zero-shot idle ticks")
     tick(1)
-    assert_true(not has_order(orders, "attack_unit", 200), "Actively firing artillery must NEVER be interrupted")
-    assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = false }), "Truly stalled artillery must focus dense multi-model infantry over lone hero")
+    assert_true(not has_order(orders, "attack_unit", 200), "Actively firing artillery already on valid target must NEVER be interrupted")
+    assert_true(has_order(orders, "attack_unit", 201, { target = 103, fast = false }), "Truly stalled multi-purpose Hellcannon must focus high-value target in range")
     assert_true(has_order(orders, "attack_unit", 202, { target = 103, fast = false }), "Truly stalled handgunners must focus nearby large cavalry threat in range")
     assert_true(has_order(orders, "attack_unit", 203, { target = 103, fast = true }), "Truly stalled missile cavalry must fire on exposed flank target")
 end)
@@ -481,24 +487,21 @@ run_test("15. 3-Tier Artillery Profiles: Helstorms->Infantry, Cannons->Giants, H
     local en_orcs  = make_unit({ uid = 102, x = 20, z = 105, men = 100, init_men = 100, val = 850,  ai = false, player = true })
     local en_gob   = make_unit({ uid = 103, x = -10,z = 105, men = 120, init_men = 120, val = 300,  ai = false, player = true })
 
-    -- 1. Helstorm (scatter_anti_infantry) aiming at lone Giant -> MUST redirect onto 100-man Orcs!
-    local ai_hel   = make_unit({ uid = 201, x = 0,  z = 350, range = 480, ammo = 24, is_arty = true, unit_type = "wh_main_emp_art_helstorm_rocket_battery", idle = false, current_target = en_giant })
-    -- 2. Great Cannon (precision_anti_large) aiming at cheap Goblin chaff -> MUST redirect onto Giant!
-    local ai_can   = make_unit({ uid = 202, x = 20, z = 350, range = 450, ammo = 24, is_arty = true, unit_type = "wh_main_emp_art_great_cannon", idle = false, current_target = en_gob })
-    -- 3. Hellcannon (multi_purpose_ap) aiming at high-value Giant -> MUST NOT be interrupted (effective vs monsters!)
-    local ai_hell1 = make_unit({ uid = 203, x = -20,z = 350, range = 450, ammo = 24, is_arty = true, unit_type = "wh_main_chs_art_hellcannon", idle = false, current_target = en_giant })
-    -- 4. Hellcannon (multi_purpose_ap) wasting ammo on cheap Goblin chaff -> MUST redirect onto high-value Giant/Elite!
-    local ai_hell2 = make_unit({ uid = 204, x = 40, z = 350, range = 450, ammo = 24, is_arty = true, unit_type = "wh_main_chs_art_hellcannon", idle = false, current_target = en_gob })
+    -- 1. Helstorm (scatter_anti_infantry: high burst ammo=264 @ 480m) -> MUST proactively lock onto 100-man Orcs, never lone Giant/Lord!
+    local ai_hel   = make_unit({ uid = 201, x = 0,  z = 350, range = 480, ammo = 264, start_ammo = 264, val = 1200, men = 32, init_men = 32, is_arty = true, idle = false })
+    -- 2. Great Cannon (precision_anti_large: low single-shot ammo=88 @ 450m) -> MUST proactively lock onto Giant!
+    local ai_can   = make_unit({ uid = 202, x = 20, z = 350, range = 450, ammo = 88,  start_ammo = 88,  val = 850,  men = 32, init_men = 32, is_arty = true, idle = false })
+    -- 3. Hellcannon (multi_purpose_ap: elite high-value sv=1400, crew=4) -> Leaves native Fire-at-Will uninterrupted while active!
+    local ai_hell1 = make_unit({ uid = 203, x = -20,z = 350, range = 450, ammo = 100, start_ammo = 100, val = 1400, men = 4,  init_men = 4,  is_arty = true, idle = false })
 
     local orders, tick = setup_battle_env({
         a1_units = { en_giant, en_orcs, en_gob }, a1_player = true,
-        a2_units = { ai_hel, ai_can, ai_hell1, ai_hell2 }, a2_player = false,
+        a2_units = { ai_hel, ai_can, ai_hell1 }, a2_player = false,
     })
     tick(1)
-    assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = false }), "Helstorm must redirect off lone Giant onto dense infantry")
-    assert_true(has_order(orders, "attack_unit", 202, { target = 101, fast = false }), "Great Cannon must redirect off cheap chaff onto Giant")
-    assert_true(not has_order(orders, "attack_unit", 203), "Hellcannon already firing at high-value Giant must NOT be interrupted")
-    assert_true(has_order(orders, "attack_unit", 204, { target = 101, fast = false }) or has_order(orders, "attack_unit", 204, { target = 102, fast = false }), "Hellcannon wasting ammo on cheap chaff must switch to high-value target")
+    assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = false }), "Helstorm must proactively lock onto dense 100-man Orcs, never lone Lord/Giant")
+    assert_true(has_order(orders, "attack_unit", 202, { target = 101, fast = false }), "Great Cannon must proactively lock onto Giant")
+    assert_true(not has_order(orders, "attack_unit", 203), "Active multi-purpose Hellcannon must remain uninterrupted on Fire-at-Will")
 end)
 
 -- ============================================================================
