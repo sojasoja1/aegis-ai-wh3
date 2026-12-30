@@ -52,6 +52,7 @@ local function make_unit(cfg)
         _pos = make_vec(cfg.x or 0, 0, cfg.z or 0),
         _hp = cfg.hp or 1.0,
         _men = cfg.men or 100,
+        _init_men = cfg.init_men or cfg.men or 100,
         _range = cfg.range or 0,
         _ammo = cfg.ammo or 0,
         _val = cfg.val or 500,
@@ -79,6 +80,7 @@ local function make_unit(cfg)
     function u:is_shattered() return false end
     function u:is_leaving_battle() return false end
     function u:number_of_men_alive() return self._men end
+    function u:initial_number_of_men() return self._init_men end
     function u:is_deployed() return true end
     function u:unary_hitpoints() return self._hp end
     function u:missile_range() return self._range end
@@ -98,6 +100,7 @@ local function make_unit(cfg)
     function u:can_use_magic() return self._can_magic end
     function u:is_in_melee() return self._in_melee end
     function u:is_idle() return self._idle end
+    function u:is_moving() return self._moving_fast end
     function u:is_moving_fast() return self._moving_fast end
     function u:is_under_missile_attack() return self._under_missile end
     function u:is_left_flank_threatened() return false end
@@ -328,6 +331,61 @@ run_test("6. MP Co-op/H2H Determinism (identical orders despite mismatched MCT; 
     -- Verify H2H Play-as-AI receives ZERO orders
     local oH2H = run_mp_client(nil, true)
     assert_true(#oH2H == 0, "Play-as-AI human army must receive zero Aegis orders")
+end)
+
+run_test("10. Cavalry Backline Interception dispatches Demigryphs within 150m to save friendly artillery", function()
+    local en_cav   = make_unit({ uid = 101, x = 0, z = 200, is_cav = true, fast_spd = 8.0, ai = false, player = true })
+    local ai_arty  = make_unit({ uid = 201, x = 0, z = 250, range = 420, ammo = 20, is_arty = true, val = 1100, rear_threat = true })
+    local ai_xbow  = make_unit({ uid = 202, x = -25, z = 240, range = 160, ammo = 20, val = 600 })
+    local ai_demi  = make_unit({ uid = 203, x = 115, z = 230, is_cav = true, fast_spd = 7.6, idle = true, moving_fast = false }) -- ~119m from en_cav (>95m inf range, <=150m cav range!)
+
+    local orders, tick = setup_battle_env({ a1_units = { en_cav }, a1_player = true, a2_units = { ai_arty, ai_xbow, ai_demi }, a2_player = false })
+    tick(1)
+    assert_true(has_order(orders, "attack_unit", 203, { target = 101, fast = true }), "Friendly cavalry within 150m must counter-charge backline flanker")
+end)
+
+run_test("11. Zero-Disruption Ranged Focus-Fire ignores actively firing artillery & only nudges truly stalled units", function()
+    local en_hero = make_unit({ uid = 101, x = 0, z = 100, men = 1, init_men = 1, val = 900, is_cmd = true, ai = false, player = true })
+    local en_inf  = make_unit({ uid = 102, x = 15, z = 105, men = 90, init_men = 90, val = 800, ai = false, player = true })
+    local en_cav  = make_unit({ uid = 103, x = 60, z = 150, men = 45, init_men = 45, is_cav = true, val = 850, ai = false, player = true })
+
+    local ai_arty_active  = make_unit({ uid = 200, x = -20, z = 350, range = 440, ammo = 25, is_arty = true, idle = true })
+    local ai_arty_stalled = make_unit({ uid = 201, x = 0, z = 350, range = 440, ammo = 25, is_arty = true, idle = true })
+    local ai_gun          = make_unit({ uid = 202, x = 55, z = 255, range = 145, ammo = 20, idle = true })
+    local ai_outr         = make_unit({ uid = 203, x = 90, z = 255, range = 130, ammo = 20, is_cav = true, fast_spd = 8.4, idle = true })
+
+    local orders, tick = setup_battle_env({
+        a1_units = { en_hero, en_inf, en_cav }, a1_player = true,
+        a2_units = { ai_arty_active, ai_arty_stalled, ai_gun, ai_outr }, a2_player = false,
+    })
+    -- Tick 1..3: active artillery expends ammo each tick; stalled units wait 4 ticks (no premature interruption!)
+    tick(1); ai_arty_active._ammo = 24
+    tick(1); ai_arty_active._ammo = 23
+    tick(1); ai_arty_active._ammo = 22
+    assert_true(not has_order(orders, "attack_unit", 201), "Must NOT interrupt artillery before 4 consecutive zero-shot idle ticks")
+    tick(1)
+    assert_true(not has_order(orders, "attack_unit", 200), "Actively firing artillery must NEVER be interrupted")
+    assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = false }), "Truly stalled artillery must focus dense multi-model infantry over lone hero")
+    assert_true(has_order(orders, "attack_unit", 202, { target = 103, fast = false }), "Truly stalled handgunners must focus nearby large cavalry threat in range")
+    assert_true(has_order(orders, "attack_unit", 203, { target = 103, fast = true }), "Truly stalled missile cavalry must fire on exposed flank target")
+end)
+
+run_test("12. Role-Aware Melee Targeting (Anti-Large -> Cav, Monsters -> Dense Infantry, Hero Wizard never charges)", function()
+    local en_inf  = make_unit({ uid = 101, x = 0, z = 100, men = 90, init_men = 90, val = 600, ai = false, player = true })
+    local en_cav  = make_unit({ uid = 102, x = 15, z = 110, men = 45, init_men = 45, is_cav = true, val = 700, ai = false, player = true })
+
+    local ai_halb = make_unit({ uid = 201, x = 0, z = 165, is_anti_cav = true, idle = true }) -- closer to en_inf (65m) vs en_cav (57m + large bonus)
+    local ai_trol = make_unit({ uid = 202, x = 10, z = 165, men = 12, init_men = 12, idle = true }) -- large monster prefers 90-man infantry block!
+    local ai_wiz  = make_unit({ uid = 203, x = 5, z = 165, men = 1, init_men = 1, can_magic = true, idle = true }) -- hero wizard must NOT melee-charge!
+
+    local orders, tick = setup_battle_env({
+        a1_units = { en_inf, en_cav }, a1_player = true,
+        a2_units = { ai_halb, ai_trol, ai_wiz }, a2_player = false,
+    })
+    tick(1)
+    assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = true }), "Anti-large infantry should prioritize charging cavalry")
+    assert_true(has_order(orders, "attack_unit", 202, { target = 101, fast = true }), "Large monster should prioritize dense multi-model infantry block")
+    assert_true(not has_order(orders, "attack_unit", 203), "Fragile hero wizard must NEVER be ordered to melee-charge")
 end)
 
 -- ============================================================================
