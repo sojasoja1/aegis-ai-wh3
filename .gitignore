@@ -1,0 +1,11 @@
+# Never commit third-party copyrighted Steam Workshop .pack binaries or staging caches
+research/mods/**/*.pack
+research/mods/_steamcmd_staging/
+research/steamcmd_staging/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp

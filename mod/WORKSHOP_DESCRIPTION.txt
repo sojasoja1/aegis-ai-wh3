@@ -1,0 +1,46 @@
+[h1]Aegis AI: Unified Tactical & Strategic Rework (Patch 9.0.6+)[/h1]
+
+[b]Aegis AI[/b] is a research-backed, zero-cheat, compatibility-first AI overhaul for [b]Total War: WARHAMMER III[/b]. Every change was verified directly against Patch 9.0.6 database schemas and engine scripting APIs to improve Campaign Strategy, Settlement Construction, Army Movement, Siege Assaults, and Real-Time Battle AI—without free gold, artificial stat cheats, or brittle memory hacks.
+
+[hr][/hr]
+
+[h2]What Aegis AI Fixes[/h2]
+
+[h3]1. Real-Time Battle & Siege AI[/h3]
+[list]
+[*][b]Ranged Disadvantage & Artillery Punishment Fix:[/b] Supervisory Lua Battle AI detects when the AI is outranged, outgunned in missile power, or taking >2.5% HP attrition under fire, pushing stalled/slow-walking melee lines into a coordinated [b]running advance[/b] instead of crawling under cannon fire.
+[*][b]Decisive Charges & Coordinated Flanking:[/b] Fixes all 22 vanilla [i]ai_usage_groups_tables[/i] entries where fast cavalry, monsters, and flying generals were misclassified as non-flankers (stopping solo general/cavalry suicide rushes). Once the main line nears (<190m), flankers decisively strike exposed enemy artillery and archers while close melee units (<95m) execute running charges instead of hesitating.
+[*][b]Siege Assault Momentum:[/b] Re-weighted [i]bai_values_major.txt[/i] and [i]bai_values_minor.txt[/i] enable fast/flanker/flying/stalker units to hunt enemy archers and prioritize breaches/gates over wall-ladder clogs, paired with a live siege stall-breaker that pushes units idling under tower fire toward enemy victory/major capture points.
+[*][b]Backline Defense & Fragile Lord Guard:[/b] Redirects nearby idle melee/anti-cavalry defenders to intercept flankers attacking AI artillery/ranged units, and pulls overextended fragile casters/low-HP lords back toward their army core.
+[*][b]Safe Hybrid Control:[/b] Vanilla C++ handles initial deployment and melee navmesh; Lua interventions use strict 8-second TTL leases and automatically release control on melee contact, rout, or expiration. Zero interference in multiplayer, replays, tutorials, or quest battles.
+[/list]
+
+[h3]2. Campaign Map Strategy & Army Movement[/h3]
+[list]
+[*][b]Real Homeland Defense:[/b] Raises AI priority for defending invaded territory (0.75 -> 7.0), actively defending capitals (0.8 -> 6.5), relieving besieged cities (3.0 -> 8.5), and recapturing lost regions (4.0 -> 7.5).
+[*][b]Smart Expansion & Hub Recruitment:[/b] Encourages completing contiguous neighboring provinces (0.0 -> 5.0), finishing off dying enemies' last settlements (5.0 -> 8.5), coordinating reinforcing stacks (5.0 -> 7.5), and recruiting at high-quality military hubs (28.0 vs 14.0 local).
+[*][b]Homeland-First Idle Stack Mobilizer:[/b] Detects healthy full AI armies (14+ units) sitting idle for 2+ turns (Turn 18+) and dispatches them via native [i]invasion_manager[/i] to intercept homeland intruders first, or press nearby hostile frontier cities, releasing cleanly back to CAI after 6 turns.
+[*][b]Conservative Stagnation-Breaker Diplomacy:[/b] Starting Turn 25+, peaceful idle major factions (0 wars, 2+ full idle armies) declare war only on bordering non-allied/non-NAP neighbors with <= -80 attitude—avoiding erratic Turn 2 lore-breaking war spam.
+[*][b]Patch 9.0.6 Safe Siege Aggression:[/b] Reduces inflated fortification strength bonuses so AI assaults instead of starving defenders for 10 turns, while intentionally NOT touching Patch 9.0's siege labour-force or attrition tables.
+[/list]
+
+[h3]3. Settlement Construction & Economy[/h3]
+[list]
+[*][b]Context-Aware Province Defense:[/b] Safe economic heartlands prioritize economy/growth (0% defense / 65% support), balanced provinces add 15-25% defense, and military/frontier provinces invest 25-30% defense & 50% military.
+[*][b]Smart Treasury Caps (Zero Free Gold):[/b] Raises AI construction funding cap (3,000 -> 9,000) and army funding cap (6,000 -> 10,000) so AI saves up cleanly for Tier 4/5 upgrades and elite units.
+[*][b]Safe Maxed-Province Pure-Growth Dismantler:[/b] Frees obsolete pure-growth slots ONLY after the capital reaches T5 AND all AI-owned minor settlements in the province reach T3—strictly whitelisted to exclude hybrid income/replenishment farms and special-economy races (WoC, Wood Elves, Tomb Kings, Nurgle, Ogres, Hordes).
+[/list]
+
+[hr][/hr]
+
+[h2]Compatibility & Load Order[/h2]
+[list]
+[*][b]Minimal Delta Architecture:[/b] Uses uniquely named surgical delta tables ([i]!aegis_*[/i]). Does NOT touch [i]unit_special_abilities_tables[/i], [i]groupformations.bin[/i], or Patch 9.0 recruitment ratios.
+[*][b]Optional MCT Support:[/b] Works with or without [b]Mod Configuration Tool (MCT v0.9+)[/b] to toggle every Battle and Campaign module live.
+[*][b]Optional Companion:[/b] Fully compatible with [b]Ranged Units Not Firing Fix[/b] (memreader Plus) for 80+ unit firing queue unlocking.
+[*][b]Incompatible with:[/b] Other standalone Campaign AI or Battle AI script overhauls (DeepWar AI, Hecleas AI Overhaul, Ultimate Battle Scripts, AI Construction Priorities Reworked) unless intentionally load-ordered.
+[*][b]Save-Game Compatible:[/b] Yes (new campaign recommended for full early-game construction/movement impact).
+[/list]
+
+[hr][/hr]
+[b]Suggested Steam Workshop Tags:[/b] Campaign, Battle, Overhaul, AI, Gameplay
