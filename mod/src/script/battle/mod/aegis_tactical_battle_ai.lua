@@ -261,7 +261,7 @@ local function scan_alliance(alliance)
     return data
 end
 
-local function find_nearest_visible_unit(source_pos, target_list, ai_alliance_idx, max_dist, prefer_unengaged)
+local function find_nearest_visible_unit(source_pos, target_list, ai_alliance_idx, max_dist, prefer_unengaged, prefer_artillery)
     local best = nil
     local best_score = 1e12
     for i = 1, #target_list do
@@ -273,7 +273,7 @@ local function find_nearest_visible_unit(source_pos, target_list, ai_alliance_id
                 if prefer_unengaged and t:is_in_melee() then
                     score = score + 75
                 end
-                if is_artillery_unit(t) then
+                if prefer_artillery and is_artillery_unit(t) then
                     score = score - 45
                 end
                 if score < best_score then
@@ -343,30 +343,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
         is_siege_attacker = (#siege_objectives > 0)
     end
 
-    -- 1. RANGED DISADVANTAGE & ANTI-SLOW-MARCH AGGRESSION (Field Battles)
-    if AEGIS_CONFIG.enable_ranged_disadvantage and (not is_siege) and ranged_pressure then
-        local issued = 0
-        for i = 1, #ai.melee_units do
-            local u = ai.melee_units[i]
-            if not u:is_in_melee() and not u:is_moving_fast() then
-                local u_pos = u:position()
-                local target = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, nil, false)
-                if target then
-                    local d = dist2d(u_pos, target:position())
-                    if d > 75 and (u:is_idle() or not u:is_moving_fast()) then
-                        local army = ai.armies_by_uid[u:unique_ui_id()]
-                        local ok = lease_and_issue(army, u, cur_tick, 5, "ranged_rush", function(uc)
-                            uc:goto_location(target:position(), true)
-                        end)
-                        if ok then issued = issued + 1 end
-                        if issued >= 8 then break end
-                    end
-                end
-            end
-        end
-    end
-
-    -- 2. DECISIVE CHARGE & COORDINATED FLANKING CONTROLLER
+    -- 1. DECISIVE CHARGE & COORDINATED FLANKING CONTROLLER (runs before long-range march so close units charge immediately!)
     if AEGIS_CONFIG.enable_decisive_charges and not is_siege then
         local line_ready = (army_separation <= AEGIS_CONFIG.flanker_commit_line_dist) or (ai.in_melee_count >= 1) or taking_missile_fire
         if line_ready then
@@ -377,11 +354,22 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local flank_issued = 0
             for i = 1, #ai.fast_units do
                 local u = ai.fast_units[i]
-                if not u:is_in_melee() and (u:is_idle() or not u:is_moving_fast()) then
+                if not u:is_in_melee() then
                     local u_pos = u:position()
-                    local target, d = find_nearest_visible_unit(u_pos, priority_pool, ai_idx, 260, true)
-                    if not target then
-                        target, d = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, 180, true)
+                    local target, d = nil, 1e12
+                    -- Snap-dive unengaged enemy artillery within 155m even while moving on a flank arc
+                    if #en.artillery_units > 0 then
+                        local arty_t, arty_d = find_nearest_visible_unit(u_pos, en.artillery_units, ai_idx, 155, true, true)
+                        if arty_t and not arty_t:is_in_melee() then
+                            target, d = arty_t, arty_d
+                        end
+                    end
+                    -- Otherwise charge exposed ranged/flanks when idling or walking
+                    if (not target) and (u:is_idle() or not u:is_moving_fast()) then
+                        target, d = find_nearest_visible_unit(u_pos, priority_pool, ai_idx, 260, true, true)
+                        if not target then
+                            target, d = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, 180, true, false)
+                        end
                     end
                     if target and d <= 260 then
                         local army = ai.armies_by_uid[u:unique_ui_id()]
@@ -400,7 +388,7 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
             local u = ai.melee_units[i]
             if not u:is_in_melee() and (u:is_idle() or not u:is_moving_fast()) then
                 local u_pos = u:position()
-                local target, d = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, AEGIS_CONFIG.infantry_charge_dist, false)
+                local target, d = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, AEGIS_CONFIG.infantry_charge_dist, false, false)
                 if target and d <= AEGIS_CONFIG.infantry_charge_dist then
                     local army = ai.armies_by_uid[u:unique_ui_id()]
                     local ok = lease_and_issue(army, u, cur_tick, 4, "decisive_charge", function(uc)
@@ -408,6 +396,29 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                     end)
                     if ok then charge_issued = charge_issued + 1 end
                     if charge_issued >= 6 then break end
+                end
+            end
+        end
+    end
+
+    -- 2. RANGED DISADVANTAGE & ANTI-SLOW-MARCH AGGRESSION (Field Battles, >95m)
+    if AEGIS_CONFIG.enable_ranged_disadvantage and (not is_siege) and ranged_pressure then
+        local issued = 0
+        for i = 1, #ai.melee_units do
+            local u = ai.melee_units[i]
+            if not u:is_in_melee() and not u:is_moving_fast() then
+                local u_pos = u:position()
+                local target = find_nearest_visible_unit(u_pos, en.all_units, ai_idx, nil, false, false)
+                if target then
+                    local d = dist2d(u_pos, target:position())
+                    if d > AEGIS_CONFIG.infantry_charge_dist and (u:is_idle() or not u:is_moving_fast()) then
+                        local army = ai.armies_by_uid[u:unique_ui_id()]
+                        local ok = lease_and_issue(army, u, cur_tick, 5, "ranged_rush", function(uc)
+                            uc:goto_location(target:position(), true)
+                        end)
+                        if ok then issued = issued + 1 end
+                        if issued >= 8 then break end
+                    end
                 end
             end
         end
@@ -576,17 +587,38 @@ local function init_aegis_battle_ai()
         return
     end
 
-    bm:register_phase_change_callback(
-        "Deployed",
-        function()
-            aegis_log("Battle deployed; starting Aegis Supervisory Tactical AI.")
-            bm:repeat_callback(
-                aegis_battle_tick,
-                AEGIS_CONFIG.tick_interval_ms,
-                "aegis_tactical_battle_tick"
-            )
-        end
-    )
+    local started = false
+    local function start_aegis_loop()
+        if started then return end
+        started = true
+        pcall(function() bm:remove_process("aegis_wait_for_battle_start") end)
+        aegis_log("Battle deployed; starting Aegis Supervisory Tactical AI.")
+        bm:repeat_callback(
+            aegis_battle_tick,
+            AEGIS_CONFIG.tick_interval_ms,
+            "aegis_tactical_battle_tick"
+        )
+    end
+
+    if bm.get_current_phase_name and bm:get_current_phase_name() == "Deployed" then
+        start_aegis_loop()
+    else
+        bm:register_phase_change_callback("Deployed", start_aegis_loop)
+        -- Failsafe for ambush / skip-deployment / scripted battles where Deployed callback may not fire
+        bm:repeat_callback(function()
+            local ok_chk, ready = pcall(function()
+                local phase = bm.get_current_phase_name and bm:get_current_phase_name() or ""
+                if phase == "Deployed" then return true end
+                if bm.time_elapsed_ms and bm:time_elapsed_ms() > 500 and not (bm.is_deployment_phase and bm:is_deployment_phase()) then
+                    return true
+                end
+                return false
+            end)
+            if ok_chk and ready then
+                start_aegis_loop()
+            end
+        end, 1000, "aegis_wait_for_battle_start")
+    end
 
     bm:register_phase_change_callback(
         "VictoryCountdown",
