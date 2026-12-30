@@ -502,6 +502,14 @@ run_test("15. 3-Tier Artillery Profiles: Helstorms->Infantry, Cannons->Giants, H
     assert_true(has_order(orders, "attack_unit", 201, { target = 102, fast = false }), "Helstorm must proactively lock onto dense 100-man Orcs, never lone Lord/Giant")
     assert_true(has_order(orders, "attack_unit", 202, { target = 101, fast = false }), "Great Cannon must proactively lock onto Giant")
     assert_true(not has_order(orders, "attack_unit", 203), "Active multi-purpose Hellcannon must remain uninterrupted on Fire-at-Will")
+
+    -- 4. Verify Great Cannon STILL engages high-threat elite infantry (e.g., Chosen / Black Orcs) when no Giant/Monster is present!
+    local en_chosen = make_unit({ uid = 108, x = 25, z = 110, men = 80,  init_men = 80,  val = 1400, ai = false, player = true })
+    local en_chaff2 = make_unit({ uid = 109, x = 20, z = 120, men = 120, init_men = 120, val = 300,  ai = false, player = true })
+    local ai_can2   = make_unit({ uid = 205, x = 20, z = 350, range = 450, ammo = 88, start_ammo = 88, val = 850, men = 32, init_men = 32, is_arty = true, idle = false })
+    local o2, t2 = setup_battle_env({ a1_units = { en_chosen, en_chaff2 }, a1_player = true, a2_units = { ai_can2 }, a2_player = false })
+    t2(1)
+    assert_true(has_order(o2, "attack_unit", 205, { target = 108, fast = false }), "Great Cannon must lock onto high-threat elite infantry when no monsters/artillery are present")
 end)
 
 -- ============================================================================

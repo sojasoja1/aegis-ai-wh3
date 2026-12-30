@@ -389,6 +389,8 @@ local function find_best_target(source_pos, target_list, ai_alliance, max_dist, 
                         score = score - 95 -- Prime counter-battery target for Cannons!
                     elseif init_m <= 16 and (is_large_unit(t) or t:is_commanding_unit() or sv >= 900) then
                         score = score - 85 -- High-priority Giant / Monster / Steam Tank / Lord!
+                    elseif sv >= 950 then
+                        score = score - 55 -- High-threat elite infantry / ranged (Chosen, Black Orcs, Ironbreakers, etc.)
                     elseif is_large_unit(t) then
                         score = score - 50 -- Heavy cavalry / monstrous infantry
                     elseif (t:number_of_men_alive() or 1) >= 70 and sv < 550 then
@@ -598,11 +600,10 @@ local function process_ai_alliance(ai_idx, ai_alliance, enemy_alliance, cur_tick
                             prefer_single_or_monster = true,
                             prefer_high_value = true,
                         })
-                        if (not stalled) and target then
-                            local tm = target:initial_number_of_men() or target:number_of_men_alive() or 60
-                            if not (is_artillery_unit(target) or is_large_unit(target) or tm <= 16) then
-                                target = nil
-                            end
+                        -- Still engages high-threat elite infantry/ranged when no monster/artillery is higher priority;
+                        -- only declines an explicit lock if the sole remaining target is worthless chaff (sv < 450)
+                        if (not stalled) and target and (target:strategic_value() or 0) < 450 and not is_large_unit(target) and not is_artillery_unit(target) then
+                            target = nil
                         end
                     elseif profile == "scatter_anti_infantry" then
                         target = find_best_target(art:position(), en.all_units, ai_alliance, max_rng, {
